@@ -39,8 +39,9 @@ impl LayoutProfileStore {
             Err(error) => return Err(error),
         };
 
-        match serde_json::from_str(&contents) {
-            Ok(store) => Ok(store),
+        match serde_json::from_str::<Self>(&contents) {
+            Ok(store) if store.schema_version == STORE_SCHEMA_VERSION => Ok(store),
+            Ok(store) => Err(unsupported_schema_error(store.schema_version)),
             Err(_) => {
                 preserve_corrupt_store(path)?;
                 Ok(Self::default())
@@ -50,6 +51,10 @@ impl LayoutProfileStore {
 
     /// Writes the store through a sibling temporary file before replacing the destination.
     pub fn save_to(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        if self.schema_version != STORE_SCHEMA_VERSION {
+            return Err(unsupported_schema_error(self.schema_version));
+        }
+
         let path = path.as_ref();
         let parent = path.parent().ok_or_else(|| {
             io::Error::new(
@@ -94,6 +99,13 @@ impl LayoutProfileStore {
 
 fn default_schema_version() -> u32 {
     STORE_SCHEMA_VERSION
+}
+
+fn unsupported_schema_error(schema_version: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unsupported layout store schema version {schema_version}"),
+    )
 }
 
 fn preserve_corrupt_store(path: &Path) -> io::Result<()> {

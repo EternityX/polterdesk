@@ -1,6 +1,6 @@
 use polterdesk::layout::model::{
-    validate_extended_layout, DisplayEntry, DisplaySnapshot, LayoutProfile, MonitorFingerprint,
-    ProfileScope, Rect,
+    validate_extended_layout, DisplayEntry, DisplaySnapshot, LayoutProfile, LayoutValidationError,
+    MonitorFingerprint, ProfileScope, Rect,
 };
 use polterdesk::settings::Settings;
 
@@ -80,6 +80,40 @@ fn layout_validation_rejects_empty_clone_missing_primary_overlap_and_gap() {
         display("source-b", 2000, 0, 1920, 1080, false),
     ])
     .is_err());
+}
+
+#[test]
+fn layout_validation_rejects_multiple_primary_displays() {
+    let entries = vec![
+        display("source-a", 0, 0, 1920, 1080, true),
+        display("source-b", 1920, 0, 1920, 1080, true),
+    ];
+
+    assert!(matches!(
+        validate_extended_layout(&entries),
+        Err(LayoutValidationError::MultiplePrimaries)
+    ));
+}
+
+#[test]
+fn layout_validation_rejects_horizontal_and_vertical_endpoint_overflow() {
+    let horizontal = vec![
+        display("source-a", 0, 0, i32::MAX, 10, true),
+        display("source-b", i32::MAX, 0, 1, 10, false),
+    ];
+    let vertical = vec![
+        display("source-a", 0, 0, 10, i32::MAX, true),
+        display("source-b", 0, i32::MAX, 10, 1, false),
+    ];
+
+    assert!(matches!(
+        validate_extended_layout(&horizontal),
+        Err(LayoutValidationError::InvalidBounds { .. })
+    ));
+    assert!(matches!(
+        validate_extended_layout(&vertical),
+        Err(LayoutValidationError::InvalidBounds { .. })
+    ));
 }
 
 #[test]

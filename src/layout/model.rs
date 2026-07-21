@@ -219,6 +219,7 @@ pub enum LayoutValidationError {
     DuplicateSource {
         source_id: String,
     },
+    MultiplePrimaries,
     MissingPrimaryAtOrigin,
     Overlap {
         first_source_id: String,
@@ -238,6 +239,9 @@ impl fmt::Display for LayoutValidationError {
             }
             Self::DuplicateSource { source_id } => {
                 write!(formatter, "display source {source_id} is duplicated")
+            }
+            Self::MultiplePrimaries => {
+                write!(formatter, "display layout has multiple primary displays")
             }
             Self::MissingPrimaryAtOrigin => {
                 write!(formatter, "display layout has no primary display at (0, 0)")
@@ -266,7 +270,11 @@ pub fn validate_extended_layout(entries: &[DisplayEntry]) -> Result<(), LayoutVa
 
     let mut sources = HashSet::with_capacity(entries.len());
     for entry in entries {
-        if entry.bounds.width <= 0 || entry.bounds.height <= 0 {
+        if entry.bounds.width <= 0
+            || entry.bounds.height <= 0
+            || entry.bounds.x.checked_add(entry.bounds.width).is_none()
+            || entry.bounds.y.checked_add(entry.bounds.height).is_none()
+        {
             return Err(LayoutValidationError::InvalidBounds {
                 source_id: display_label(entry),
             });
@@ -280,10 +288,14 @@ pub fn validate_extended_layout(entries: &[DisplayEntry]) -> Result<(), LayoutVa
         }
     }
 
-    if !entries
-        .iter()
-        .any(|entry| entry.is_primary && entry.bounds.x == 0 && entry.bounds.y == 0)
-    {
+    let mut primary_entries = entries.iter().filter(|entry| entry.is_primary);
+    let Some(primary) = primary_entries.next() else {
+        return Err(LayoutValidationError::MissingPrimaryAtOrigin);
+    };
+    if primary_entries.next().is_some() {
+        return Err(LayoutValidationError::MultiplePrimaries);
+    }
+    if primary.bounds.x != 0 || primary.bounds.y != 0 {
         return Err(LayoutValidationError::MissingPrimaryAtOrigin);
     }
 
@@ -337,11 +349,11 @@ fn rectangles_share_edge(first: Rect, second: Rect) -> bool {
 }
 
 fn right(rect: Rect) -> i32 {
-    rect.x.saturating_add(rect.width)
+    rect.x + rect.width
 }
 
 fn bottom(rect: Rect) -> i32 {
-    rect.y.saturating_add(rect.height)
+    rect.y + rect.height
 }
 
 fn display_label(entry: &DisplayEntry) -> String {

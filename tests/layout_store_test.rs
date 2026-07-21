@@ -15,9 +15,9 @@ fn temp_store_path() -> PathBuf {
 }
 
 #[test]
-fn layout_store_round_trips_versioned_profiles_atomically() {
+fn layout_store_replaces_existing_versioned_profile_atomically() {
     let path = temp_store_path();
-    let store = LayoutProfileStore {
+    let first = LayoutProfileStore {
         schema_version: 1,
         profiles: vec![LayoutProfile {
             id: "home".into(),
@@ -29,12 +29,28 @@ fn layout_store_round_trips_versioned_profiles_atomically() {
         }],
         armed_profile_id: Some("home".into()),
     };
+    let replacement = LayoutProfileStore {
+        schema_version: 1,
+        armed_profile_id: None,
+        profiles: Vec::new(),
+    };
 
-    store.save_to(&path).unwrap();
+    first.save_to(&path).unwrap();
+    replacement.save_to(&path).unwrap();
     let loaded = LayoutProfileStore::load_from(&path).unwrap();
 
-    assert_eq!(loaded, store);
-    assert!(!path.with_extension("tmp").exists());
+    assert_eq!(loaded, replacement);
+    assert_ne!(loaded, first);
+    let temporary_count = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".display-layouts.json.") && name.ends_with(".tmp")
+        })
+        .count();
+    assert_eq!(temporary_count, 0);
 }
 
 #[test]
@@ -65,4 +81,31 @@ fn layout_store_preserves_invalid_json_as_timestamped_corrupt_file() {
         })
         .count();
     assert_eq!(corrupt_count, 1);
+}
+
+#[test]
+fn layout_store_rejects_unsupported_schema_without_altering_file() {
+    let path = temp_store_path();
+    let future_store = br#"{"schema_version":2,"future_field":{"must":"survive"},"profiles":[]}"#;
+    std::fs::write(&path, future_store).unwrap();
+
+    let error = LayoutProfileStore::load_from(&path).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&path).unwrap(), future_store);
+}
+
+#[test]
+fn layout_store_does_not_save_unsupported_schema() {
+    let path = temp_store_path();
+    let unsupported = LayoutProfileStore {
+        schema_version: 2,
+        armed_profile_id: None,
+        profiles: Vec::new(),
+    };
+
+    let error = unsupported.save_to(&path).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!path.exists());
 }
