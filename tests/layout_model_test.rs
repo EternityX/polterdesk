@@ -38,6 +38,7 @@ fn display(
         orientation: 0,
         refresh_rate_millihz: 60_000,
         scaling: 100,
+        dpi_relative_step: None,
     }
 }
 

@@ -1,5 +1,7 @@
 //! Platform-independent models and persistence for display and window layouts.
 
+pub mod display;
+pub mod dpi;
 pub mod matching;
 pub mod model;
 pub mod store;

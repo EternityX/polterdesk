@@ -4129,6 +4129,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2",
  "windows 0.61.3",
 ]
 

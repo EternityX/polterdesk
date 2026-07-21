@@ -69,6 +69,9 @@ pub struct DisplayEntry {
     pub refresh_rate_millihz: u32,
     #[serde(default)]
     pub scaling: i32,
+    /// Undocumented CCD source-DPI relative step, captured only when explicitly enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_relative_step: Option<i32>,
 }
 
 /// The captured display portion of a profile.
