@@ -129,9 +129,14 @@ pub fn source_mode_index_from_raw(path_flags: u32, raw: u32) -> u32 {
     }
 }
 
-pub fn source_mode_index_candidates(path_flags: u32, raw: u32) -> [Option<u32>; 2] {
+pub fn source_mode_index_candidates(
+    virtual_mode_aware: bool,
+    path_flags: u32,
+    raw: u32,
+) -> [Option<u32>; 2] {
     let primary = source_mode_index_from_raw(path_flags, raw);
-    if path_flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE == 0
+    if virtual_mode_aware
+        && path_flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE == 0
         && raw & 0xffff == u32::from(u16::MAX)
         && raw >> 16 != u32::from(u16::MAX)
     {
@@ -169,10 +174,13 @@ pub fn target_mode_index_raw(path_flags: u32, index: Option<u32>) -> Result<u32,
     }
 }
 
-pub fn read_path_source_mode_indices(path: &DISPLAYCONFIG_PATH_INFO) -> [Option<u32>; 2] {
+pub fn read_path_source_mode_indices(
+    virtual_mode_aware: bool,
+    path: &DISPLAYCONFIG_PATH_INFO,
+) -> [Option<u32>; 2] {
     // SAFETY: Reading either union view as the common u32 storage is valid.
     let raw = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
-    source_mode_index_candidates(path.flags, raw)
+    source_mode_index_candidates(virtual_mode_aware, path.flags, raw)
 }
 
 pub fn set_path_mode_indices(
@@ -599,6 +607,7 @@ struct SuppliedConfig {
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
     awareness: CcdAwareness,
+    allow_changes: bool,
 }
 
 #[derive(Default)]
@@ -680,6 +689,7 @@ impl WindowsCcd {
             paths,
             modes,
             awareness: topology.awareness,
+            allow_changes: true,
         })
     }
 
@@ -958,22 +968,42 @@ fn query_flags(
     QUERY_DISPLAY_CONFIG_FLAGS(flags)
 }
 
-fn set_flags(awareness: CcdAwareness, apply: bool) -> SET_DISPLAY_CONFIG_FLAGS {
-    // The target mode is deliberately omitted because the profile does not persist physical
-    // signal timing. ALLOW_CHANGES lets CCD select only the cofunctional target timing; canonical
-    // post-apply verification still enforces source geometry, rotation, scaling, and path refresh.
-    let mut flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_ALLOW_CHANGES.0;
+pub fn display_config_flags(
+    virtual_mode_aware: bool,
+    virtual_refresh_aware: bool,
+    apply: bool,
+    allow_changes: bool,
+) -> u32 {
+    let mut flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG.0;
+    if allow_changes {
+        // Synthesized configs omit physical target timing. ALLOW_CHANGES lets CCD select a
+        // cofunctional target timing; canonical verification enforces all persisted fields.
+        flags |= SDC_ALLOW_CHANGES.0;
+    }
     flags |= if apply { SDC_APPLY.0 } else { SDC_VALIDATE.0 };
     if apply {
         flags |= SDC_SAVE_TO_DATABASE.0;
     }
-    if awareness.virtual_mode {
+    if virtual_mode_aware {
         flags |= SDC_VIRTUAL_MODE_AWARE.0;
     }
-    if awareness.virtual_refresh {
+    if virtual_refresh_aware {
         flags |= SDC_VIRTUAL_REFRESH_RATE_AWARE.0;
     }
-    SET_DISPLAY_CONFIG_FLAGS(flags)
+    flags
+}
+
+fn set_flags(
+    awareness: CcdAwareness,
+    apply: bool,
+    allow_changes: bool,
+) -> SET_DISPLAY_CONFIG_FLAGS {
+    SET_DISPLAY_CONFIG_FLAGS(display_config_flags(
+        awareness.virtual_mode,
+        awareness.virtual_refresh,
+        apply,
+        allow_changes,
+    ))
 }
 
 fn set_ccd_config(config: &SuppliedConfig, apply: bool) -> Result<(), DisplayError> {
@@ -983,7 +1013,7 @@ fn set_ccd_config(config: &SuppliedConfig, apply: bool) -> Result<(), DisplayErr
         SetDisplayConfig(
             Some(&config.paths),
             Some(&config.modes),
-            set_flags(config.awareness, apply),
+            set_flags(config.awareness, apply, config.allow_changes),
         )
     };
     if result != 0 {
@@ -1000,6 +1030,7 @@ fn set_raw_ccd_topology(topology: &CcdTopology) -> Result<(), DisplayError> {
         paths: topology.paths.clone(),
         modes: topology.modes.clone(),
         awareness: topology.awareness,
+        allow_changes: false,
     };
     set_ccd_config(&config, true)
 }
@@ -1024,7 +1055,10 @@ fn source_mode(
     topology: &CcdTopology,
     path: &DISPLAYCONFIG_PATH_INFO,
 ) -> Result<DISPLAYCONFIG_SOURCE_MODE, DisplayError> {
-    for index in read_path_source_mode_indices(path).into_iter().flatten() {
+    for index in read_path_source_mode_indices(topology.awareness.virtual_mode, path)
+        .into_iter()
+        .flatten()
+    {
         let Some(mode) = topology.modes.get(index as usize) else {
             continue;
         };

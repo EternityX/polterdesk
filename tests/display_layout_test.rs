@@ -1,16 +1,20 @@
 use polterdesk::layout::display::{
-    canonical_layout_matches, monitor_fingerprint_from_edid, plan_display_mode,
-    read_path_source_mode_indices, restore_display_topology, set_path_mode_indices,
-    source_mode_index_candidates, source_mode_index_from_raw, source_mode_index_raw,
-    synthesize_display_path_candidates, synthesize_display_paths, target_mode_index_raw,
-    CurrentMonitor, CurrentPath, DisplayConfigIo, DisplayError, PathIdentity, RollbackTopology,
-    SynthesizedPath,
+    canonical_layout_matches, display_config_flags, monitor_fingerprint_from_edid,
+    plan_display_mode, read_path_source_mode_indices, restore_display_topology,
+    set_path_mode_indices, source_mode_index_candidates, source_mode_index_from_raw,
+    source_mode_index_raw, synthesize_display_path_candidates, synthesize_display_paths,
+    target_mode_index_raw, CurrentMonitor, CurrentPath, DisplayConfigIo, DisplayError,
+    PathIdentity, RollbackTopology, SynthesizedPath,
 };
 use polterdesk::layout::{
     DisplayEntry, DisplaySnapshot, MonitorFingerprint, Rect, TopologyOutcome,
 };
 use std::collections::VecDeque;
-use windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO;
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_PATH_INFO, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SDC_VIRTUAL_MODE_AWARE,
+    SDC_VIRTUAL_REFRESH_RATE_AWARE,
+};
 use windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
 
 fn fingerprint(serial: &str) -> MonitorFingerprint {
@@ -155,6 +159,30 @@ fn display_mode_plan_does_not_conflate_virtual_refresh_with_physical_signal() {
 }
 
 #[test]
+fn display_config_flags_relax_synthesized_modes_but_keep_raw_rollback_strict() {
+    let validate = display_config_flags(true, true, false, true);
+    let synthesized_apply = display_config_flags(true, true, true, true);
+    let raw_rollback = display_config_flags(true, true, true, false);
+    let awareness = SDC_VIRTUAL_MODE_AWARE.0 | SDC_VIRTUAL_REFRESH_RATE_AWARE.0;
+    assert_eq!(
+        validate,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_VALIDATE.0 | SDC_ALLOW_CHANGES.0 | awareness
+    );
+    assert_eq!(
+        synthesized_apply,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG.0
+            | SDC_APPLY.0
+            | SDC_SAVE_TO_DATABASE.0
+            | SDC_ALLOW_CHANGES.0
+            | awareness
+    );
+    assert_eq!(
+        raw_rollback,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_APPLY.0 | SDC_SAVE_TO_DATABASE.0 | awareness
+    );
+}
+
+#[test]
 fn display_mode_indices_use_each_paths_virtual_support_flag() {
     let ordinary_flags = 0;
     let virtual_flags = DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
@@ -178,17 +206,21 @@ fn display_mode_indices_use_each_paths_virtual_support_flag() {
 }
 
 #[test]
-fn display_mode_index_candidates_safely_handle_os_packed_value_without_support_flag() {
+fn display_mode_index_fallback_requires_virtual_aware_query_and_exact_sentinel_shape() {
     // Observed from QDC_VIRTUAL_MODE_AWARE on Windows 11: ACTIVE only, but packed 1:FFFF.
     assert_eq!(
-        source_mode_index_candidates(0, 0x0001_ffff),
+        source_mode_index_candidates(true, 0, 0x0001_ffff),
         [Some(0x0001_ffff), Some(1)]
     );
     assert_eq!(
-        source_mode_index_candidates(DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE, 0x0001_ffff),
+        source_mode_index_candidates(false, 0, 0x0001_ffff),
+        [Some(0x0001_ffff), None]
+    );
+    assert_eq!(
+        source_mode_index_candidates(true, DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE, 0x0001_ffff),
         [Some(1), None]
     );
-    assert_eq!(source_mode_index_candidates(0, 7), [Some(7), None]);
+    assert_eq!(source_mode_index_candidates(true, 0, 7), [Some(7), None]);
 }
 
 #[test]
@@ -200,9 +232,12 @@ fn display_mixed_raw_paths_read_and_write_their_own_union_layouts() {
     virtual_path.flags = DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
     virtual_path.sourceInfo.Anonymous.modeInfoIdx = 0x0003_ffff;
 
-    assert_eq!(read_path_source_mode_indices(&ordinary), [Some(7), None]);
     assert_eq!(
-        read_path_source_mode_indices(&virtual_path),
+        read_path_source_mode_indices(false, &ordinary),
+        [Some(7), None]
+    );
+    assert_eq!(
+        read_path_source_mode_indices(true, &virtual_path),
         [Some(3), None]
     );
 
