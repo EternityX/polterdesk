@@ -1,11 +1,17 @@
 use polterdesk::layout::display::{
-    canonical_layout_matches, monitor_fingerprint_from_edid, restore_display_topology,
-    synthesize_display_paths, CurrentMonitor, CurrentPath, DisplayConfigIo, DisplayError,
-    PathIdentity, RollbackTopology,
+    canonical_layout_matches, monitor_fingerprint_from_edid, plan_display_mode,
+    read_path_source_mode_indices, restore_display_topology, set_path_mode_indices,
+    source_mode_index_candidates, source_mode_index_from_raw, source_mode_index_raw,
+    synthesize_display_path_candidates, synthesize_display_paths, target_mode_index_raw,
+    CurrentMonitor, CurrentPath, DisplayConfigIo, DisplayError, PathIdentity, RollbackTopology,
+    SynthesizedPath,
 };
 use polterdesk::layout::{
     DisplayEntry, DisplaySnapshot, MonitorFingerprint, Rect, TopologyOutcome,
 };
+use std::collections::VecDeque;
+use windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO;
+use windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
 
 fn fingerprint(serial: &str) -> MonitorFingerprint {
     MonitorFingerprint {
@@ -110,6 +116,114 @@ fn display_edid_parser_extracts_stable_identity_and_hash() {
 }
 
 #[test]
+fn display_mode_plan_keeps_source_geometry_and_omits_physical_target_timing() {
+    let mut saved = entry("A", 0, true);
+    saved.mode_width = 1920;
+    saved.mode_height = 1080;
+    saved.scaling = 3; // stretched GPU scaling onto any cofunctional target timing
+    saved.orientation = 2;
+    saved.refresh_rate_millihz = 59_940;
+
+    let plan = plan_display_mode(&saved).unwrap();
+
+    assert_eq!((plan.source_width, plan.source_height), (1920, 1080));
+    assert_eq!(plan.rotation, 2);
+    assert_eq!(plan.scaling, Some(3));
+    assert_eq!(plan.path_refresh.unwrap().numerator, 2_997);
+    assert_eq!(plan.path_refresh.unwrap().denominator, 50);
+    assert!(!plan.supplies_target_mode);
+
+    saved.orientation = 4;
+    assert_eq!(plan_display_mode(&saved).unwrap().rotation, 4);
+}
+
+#[test]
+fn display_mode_plan_does_not_conflate_virtual_refresh_with_physical_signal() {
+    let mut saved = entry("A", 0, true);
+    saved.refresh_rate_millihz = 60_000; // virtual path refresh
+    let unrelated_physical_refresh_millihz = 120_000;
+
+    let plan = plan_display_mode(&saved).unwrap();
+
+    assert_eq!(plan.path_refresh.unwrap().numerator, 60);
+    assert_eq!(plan.path_refresh.unwrap().denominator, 1);
+    assert_ne!(
+        saved.refresh_rate_millihz,
+        unrelated_physical_refresh_millihz
+    );
+    assert!(!plan.supplies_target_mode);
+}
+
+#[test]
+fn display_mode_indices_use_each_paths_virtual_support_flag() {
+    let ordinary_flags = 0;
+    let virtual_flags = DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+
+    assert_eq!(source_mode_index_raw(ordinary_flags, 7).unwrap(), 7);
+    assert_eq!(source_mode_index_from_raw(ordinary_flags, 7), 7);
+
+    let packed = source_mode_index_raw(virtual_flags, 7).unwrap();
+    assert_eq!(packed & 0xffff, u32::from(u16::MAX));
+    assert_eq!(source_mode_index_from_raw(virtual_flags, packed), 7);
+
+    assert_eq!(
+        target_mode_index_raw(ordinary_flags, None).unwrap(),
+        u32::MAX
+    );
+    assert_eq!(
+        target_mode_index_raw(virtual_flags, None).unwrap(),
+        u32::MAX
+    );
+    assert_ne!(source_mode_index_from_raw(ordinary_flags, packed), 7);
+}
+
+#[test]
+fn display_mode_index_candidates_safely_handle_os_packed_value_without_support_flag() {
+    // Observed from QDC_VIRTUAL_MODE_AWARE on Windows 11: ACTIVE only, but packed 1:FFFF.
+    assert_eq!(
+        source_mode_index_candidates(0, 0x0001_ffff),
+        [Some(0x0001_ffff), Some(1)]
+    );
+    assert_eq!(
+        source_mode_index_candidates(DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE, 0x0001_ffff),
+        [Some(1), None]
+    );
+    assert_eq!(source_mode_index_candidates(0, 7), [Some(7), None]);
+}
+
+#[test]
+fn display_mixed_raw_paths_read_and_write_their_own_union_layouts() {
+    let mut ordinary = DISPLAYCONFIG_PATH_INFO::default();
+    ordinary.flags = 0;
+    ordinary.sourceInfo.Anonymous.modeInfoIdx = 7;
+    let mut virtual_path = DISPLAYCONFIG_PATH_INFO::default();
+    virtual_path.flags = DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+    virtual_path.sourceInfo.Anonymous.modeInfoIdx = 0x0003_ffff;
+
+    assert_eq!(read_path_source_mode_indices(&ordinary), [Some(7), None]);
+    assert_eq!(
+        read_path_source_mode_indices(&virtual_path),
+        [Some(3), None]
+    );
+
+    set_path_mode_indices(&mut ordinary, 11, None).unwrap();
+    set_path_mode_indices(&mut virtual_path, 13, None).unwrap();
+    assert_eq!(unsafe { ordinary.sourceInfo.Anonymous.modeInfoIdx }, 11);
+    assert_eq!(
+        unsafe { ordinary.targetInfo.Anonymous.modeInfoIdx },
+        u32::MAX
+    );
+    assert_eq!(
+        unsafe { virtual_path.sourceInfo.Anonymous.modeInfoIdx },
+        0x000d_ffff
+    );
+    assert_eq!(
+        unsafe { virtual_path.targetInfo.Anonymous.modeInfoIdx },
+        u32::MAX
+    );
+}
+
+#[test]
 fn display_synthesis_requires_exact_monitor_set() {
     let saved = DisplaySnapshot {
         entries: vec![entry("A", 0, true), entry("B", 1920, false)],
@@ -180,6 +294,34 @@ fn display_synthesis_rejects_unavailable_or_source_colliding_paths() {
 }
 
 #[test]
+fn display_synthesis_enumerates_deterministic_bounded_unique_source_candidates() {
+    let saved = DisplaySnapshot {
+        entries: vec![entry("A", 0, true), entry("B", 1920, false)],
+    };
+    let mut active_a = path(1, 0, 10, true);
+    active_a.active = true;
+    let current = vec![
+        CurrentMonitor {
+            fingerprint: fingerprint("A"),
+            paths: vec![path(1, 2, 12, true), active_a],
+        },
+        CurrentMonitor {
+            fingerprint: fingerprint("B"),
+            paths: vec![path(1, 1, 11, true), path(1, 3, 13, true)],
+        },
+    ];
+
+    let candidates = synthesize_display_path_candidates(&saved, &current).unwrap();
+
+    assert_eq!(candidates.len(), 4);
+    assert_eq!(candidates[0][0].identity.source_id, 0);
+    assert_eq!(candidates[0][1].identity.source_id, 1);
+    assert_eq!(candidates[1][0].identity.source_id, 0);
+    assert_eq!(candidates[1][1].identity.source_id, 3);
+    assert_eq!(candidates[2][0].identity.source_id, 2);
+}
+
+#[test]
 fn display_canonical_comparison_ignores_order_and_transient_capture_ids() {
     let saved = DisplaySnapshot {
         entries: vec![entry("A", 0, true), entry("B", 1920, false)],
@@ -218,23 +360,76 @@ fn display_canonical_comparison_ignores_order_and_transient_capture_ids() {
     ));
 }
 
+#[test]
+fn display_canonical_comparison_normalizes_defaulted_restore_fields() {
+    let mut saved_entry = entry("A", 0, true);
+    saved_entry.mode_width = 0;
+    saved_entry.mode_height = 0;
+    saved_entry.orientation = 0;
+    saved_entry.scaling = 0;
+    saved_entry.refresh_rate_millihz = 0;
+    let saved = DisplaySnapshot {
+        entries: vec![saved_entry],
+    };
+    let mut actual_entry = entry("A", 0, true);
+    actual_entry.orientation = 1;
+    actual_entry.scaling = 3;
+    actual_entry.refresh_rate_millihz = 59_940;
+    let actual = DisplaySnapshot {
+        entries: vec![actual_entry],
+    };
+
+    assert!(canonical_layout_matches(&saved, &actual));
+}
+
 struct FakeConfigIo {
     events: Vec<&'static str>,
-    rollback_snapshot: DisplaySnapshot,
-    current: Vec<CurrentMonitor>,
-    after_apply: Result<DisplaySnapshot, DisplayError>,
+    rollback_capture: Result<RollbackTopology<u32>, DisplayError>,
+    current_result: Result<Vec<CurrentMonitor>, DisplayError>,
+    validate_results: VecDeque<Result<(), DisplayError>>,
+    accepted_candidate: Option<Vec<PathIdentity>>,
+    apply_result: Result<(), DisplayError>,
+    applied_candidate: Option<Vec<PathIdentity>>,
+    capture_results: VecDeque<Result<DisplaySnapshot, DisplayError>>,
     rollback_result: Result<(), DisplayError>,
+    capture_count: usize,
 }
 
 impl Default for FakeConfigIo {
     fn default() -> Self {
         Self {
             events: Vec::new(),
-            rollback_snapshot: DisplaySnapshot::default(),
-            current: Vec::new(),
-            after_apply: Ok(DisplaySnapshot::default()),
+            rollback_capture: Ok(RollbackTopology {
+                raw: 42,
+                canonical: DisplaySnapshot::default(),
+            }),
+            current_result: Ok(Vec::new()),
+            validate_results: VecDeque::new(),
+            accepted_candidate: None,
+            apply_result: Ok(()),
+            applied_candidate: None,
+            capture_results: VecDeque::new(),
             rollback_result: Ok(()),
+            capture_count: 0,
         }
+    }
+}
+
+fn path_ids(paths: &[SynthesizedPath]) -> Vec<PathIdentity> {
+    paths.iter().map(|path| path.identity).collect()
+}
+
+fn restore_io(saved: &DisplaySnapshot, rollback: DisplaySnapshot) -> FakeConfigIo {
+    FakeConfigIo {
+        rollback_capture: Ok(RollbackTopology {
+            raw: 42,
+            canonical: rollback,
+        }),
+        current_result: Ok(vec![CurrentMonitor {
+            fingerprint: saved.entries[0].monitor.clone(),
+            paths: vec![path(8, 4, 9, true)],
+        }]),
+        ..Default::default()
     }
 }
 
@@ -245,36 +440,45 @@ impl DisplayConfigIo for FakeConfigIo {
         &mut self,
     ) -> Result<RollbackTopology<Self::RawTopology>, DisplayError> {
         self.events.push("capture_rollback");
-        Ok(RollbackTopology {
-            raw: 42,
-            canonical: self.rollback_snapshot.clone(),
-        })
+        self.rollback_capture.clone()
     }
 
     fn query_all_current_monitors(&mut self) -> Result<Vec<CurrentMonitor>, DisplayError> {
         self.events.push("query_all");
-        Ok(self.current.clone())
+        self.current_result.clone()
     }
 
-    fn validate(
-        &mut self,
-        _paths: &[polterdesk::layout::display::SynthesizedPath],
-    ) -> Result<(), DisplayError> {
+    fn validate(&mut self, paths: &[SynthesizedPath]) -> Result<(), DisplayError> {
         self.events.push("validate");
-        Ok(())
+        let result = self.validate_results.pop_front().unwrap_or(Ok(()));
+        if result.is_ok() {
+            self.accepted_candidate = Some(path_ids(paths));
+        }
+        result
     }
 
-    fn apply_and_save(
-        &mut self,
-        _paths: &[polterdesk::layout::display::SynthesizedPath],
-    ) -> Result<(), DisplayError> {
+    fn apply_and_save(&mut self, paths: &[SynthesizedPath]) -> Result<(), DisplayError> {
         self.events.push("apply");
-        Ok(())
+        let ids = path_ids(paths);
+        if self.accepted_candidate.as_ref() != Some(&ids) {
+            return Err(DisplayError::Platform(
+                "applied candidate was not the validated candidate".into(),
+            ));
+        }
+        self.applied_candidate = Some(ids);
+        self.apply_result.clone()
     }
 
     fn capture_canonical_active(&mut self) -> Result<DisplaySnapshot, DisplayError> {
-        self.events.push("verify");
-        self.after_apply.clone()
+        self.capture_count += 1;
+        self.events.push(if self.capture_count == 1 {
+            "verify_apply"
+        } else {
+            "verify_rollback"
+        });
+        self.capture_results
+            .pop_front()
+            .unwrap_or_else(|| Err(DisplayError::Platform("unexpected canonical query".into())))
     }
 
     fn rollback(&mut self, _topology: &Self::RawTopology) -> Result<(), DisplayError> {
@@ -290,20 +494,16 @@ fn display_restore_validates_applies_verifies_then_rolls_back_on_mismatch() {
     };
     let mut wrong = entry("A", 0, true);
     wrong.bounds.width = 1280;
-    let mut io = FakeConfigIo {
-        rollback_snapshot: DisplaySnapshot {
-            entries: vec![wrong.clone()],
-        },
-        current: vec![CurrentMonitor {
-            fingerprint: fingerprint("A"),
-            paths: vec![path(8, 4, 9, true)],
-        }],
-        after_apply: Ok(DisplaySnapshot {
+    let rollback = DisplaySnapshot {
+        entries: vec![wrong.clone()],
+    };
+    let mut io = restore_io(&saved, rollback.clone());
+    io.capture_results = VecDeque::from([
+        Ok(DisplaySnapshot {
             entries: vec![wrong],
         }),
-        rollback_result: Ok(()),
-        ..Default::default()
-    };
+        Ok(rollback),
+    ]);
 
     let report = restore_display_topology(&mut io, &saved);
 
@@ -315,8 +515,9 @@ fn display_restore_validates_applies_verifies_then_rolls_back_on_mismatch() {
             "query_all",
             "validate",
             "apply",
-            "verify",
-            "rollback"
+            "verify_apply",
+            "rollback",
+            "verify_rollback"
         ]
     );
     assert!(report
@@ -332,20 +533,14 @@ fn display_restore_records_post_apply_and_rollback_failures() {
     };
     let mut wrong = entry("A", 0, true);
     wrong.bounds.width = 1280;
-    let mut io = FakeConfigIo {
-        rollback_snapshot: DisplaySnapshot {
-            entries: vec![wrong.clone()],
-        },
-        current: vec![CurrentMonitor {
-            fingerprint: fingerprint("A"),
-            paths: vec![path(8, 4, 9, true)],
-        }],
-        after_apply: Ok(DisplaySnapshot {
-            entries: vec![wrong],
-        }),
-        rollback_result: Err(DisplayError::Platform("rollback rejected".into())),
-        ..Default::default()
+    let rollback = DisplaySnapshot {
+        entries: vec![wrong.clone()],
     };
+    let mut io = restore_io(&saved, rollback);
+    io.capture_results = VecDeque::from([Ok(DisplaySnapshot {
+        entries: vec![wrong],
+    })]);
+    io.rollback_result = Err(DisplayError::Platform("rollback rejected".into()));
 
     let report = restore_display_topology(&mut io, &saved);
 
@@ -356,6 +551,209 @@ fn display_restore_records_post_apply_and_rollback_failures() {
     assert!(message.contains("rollback rejected"));
 }
 
+#[test]
+fn display_restore_validates_candidates_until_one_succeeds_and_applies_that_candidate() {
+    let saved = DisplaySnapshot {
+        entries: vec![entry("A", 0, true)],
+    };
+    let mut rollback_entry = entry("A", 0, true);
+    rollback_entry.bounds.width = 1280;
+    let mut io = restore_io(
+        &saved,
+        DisplaySnapshot {
+            entries: vec![rollback_entry],
+        },
+    );
+    io.current_result = Ok(vec![CurrentMonitor {
+        fingerprint: fingerprint("A"),
+        paths: vec![path(8, 4, 9, true), path(8, 7, 12, true)],
+    }]);
+    io.validate_results = VecDeque::from([
+        Err(DisplayError::Platform("candidate one rejected".into())),
+        Ok(()),
+    ]);
+    io.capture_results = VecDeque::from([Ok(saved.clone())]);
+
+    let report = restore_display_topology(&mut io, &saved);
+
+    assert_eq!(report.topology, TopologyOutcome::Applied);
+    assert_eq!(
+        io.events
+            .iter()
+            .filter(|event| **event == "validate")
+            .count(),
+        2
+    );
+    assert_eq!(io.applied_candidate.unwrap()[0].source_id, 7);
+}
+
+#[test]
+fn display_restore_reports_when_all_candidates_fail_validation() {
+    let saved = DisplaySnapshot {
+        entries: vec![entry("A", 0, true)],
+    };
+    let mut rollback_entry = entry("A", 0, true);
+    rollback_entry.bounds.width = 1280;
+    let mut io = restore_io(
+        &saved,
+        DisplaySnapshot {
+            entries: vec![rollback_entry],
+        },
+    );
+    io.current_result = Ok(vec![CurrentMonitor {
+        fingerprint: fingerprint("A"),
+        paths: vec![path(8, 4, 9, true), path(8, 7, 12, true)],
+    }]);
+    io.validate_results = VecDeque::from([
+        Err(DisplayError::Platform("first invalid".into())),
+        Err(DisplayError::Platform("second invalid".into())),
+    ]);
+
+    let report = restore_display_topology(&mut io, &saved);
+
+    let TopologyOutcome::Failed(message) = report.topology else {
+        panic!("expected failed outcome");
+    };
+    assert!(message.contains("all 2 display path candidates failed validation"));
+    assert!(!io.events.contains(&"apply"));
+}
+
+#[test]
+fn display_restore_verifies_rollback_query_and_canonical_state() {
+    let saved = DisplaySnapshot {
+        entries: vec![entry("A", 0, true)],
+    };
+    let mut rollback_entry = entry("A", 0, true);
+    rollback_entry.bounds.width = 1280;
+    let rollback = DisplaySnapshot {
+        entries: vec![rollback_entry.clone()],
+    };
+    let mut post_apply = entry("A", 0, true);
+    post_apply.bounds.width = 1600;
+
+    for rollback_verification in [
+        Err(DisplayError::Platform("rollback query failed".into())),
+        Ok(DisplaySnapshot {
+            entries: vec![post_apply.clone()],
+        }),
+    ] {
+        let mut io = restore_io(&saved, rollback.clone());
+        io.capture_results = VecDeque::from([
+            Ok(DisplaySnapshot {
+                entries: vec![post_apply.clone()],
+            }),
+            rollback_verification,
+        ]);
+
+        let report = restore_display_topology(&mut io, &saved);
+
+        let TopologyOutcome::Failed(message) = report.topology else {
+            panic!("expected rollback verification failure");
+        };
+        assert!(message.contains("rollback verification"));
+        assert_eq!(io.events.last(), Some(&"verify_rollback"));
+    }
+}
+
+#[test]
+fn display_restore_covers_preapply_failure_branches_without_later_calls() {
+    let saved = DisplaySnapshot {
+        entries: vec![entry("A", 0, true)],
+    };
+    let mut rollback_entry = entry("A", 0, true);
+    rollback_entry.bounds.width = 1280;
+    let rollback = DisplaySnapshot {
+        entries: vec![rollback_entry],
+    };
+
+    let mut rollback_failure = restore_io(&saved, rollback.clone());
+    rollback_failure.rollback_capture = Err(DisplayError::Platform("snapshot failed".into()));
+    assert!(matches!(
+        restore_display_topology(&mut rollback_failure, &saved).topology,
+        TopologyOutcome::Failed(_)
+    ));
+    assert_eq!(rollback_failure.events, vec!["capture_rollback"]);
+
+    let mut query_failure = restore_io(&saved, rollback.clone());
+    query_failure.current_result = Err(DisplayError::Platform("all paths failed".into()));
+    assert!(matches!(
+        restore_display_topology(&mut query_failure, &saved).topology,
+        TopologyOutcome::Skipped(_)
+    ));
+    assert_eq!(query_failure.events, vec!["capture_rollback", "query_all"]);
+
+    let mut apply_failure = restore_io(&saved, rollback);
+    apply_failure.apply_result = Err(DisplayError::Platform("apply rejected".into()));
+    assert!(matches!(
+        restore_display_topology(&mut apply_failure, &saved).topology,
+        TopologyOutcome::Failed(_)
+    ));
+    assert_eq!(
+        apply_failure.events,
+        vec!["capture_rollback", "query_all", "validate", "apply"]
+    );
+}
+
+#[test]
+fn display_restore_covers_verification_query_failure_and_success() {
+    let saved = DisplaySnapshot {
+        entries: vec![entry("A", 0, true)],
+    };
+    let mut rollback_entry = entry("A", 0, true);
+    rollback_entry.bounds.width = 1280;
+    let rollback = DisplaySnapshot {
+        entries: vec![rollback_entry],
+    };
+
+    let mut query_failure = restore_io(&saved, rollback.clone());
+    query_failure.capture_results = VecDeque::from([
+        Err(DisplayError::Platform("verify query failed".into())),
+        Ok(rollback.clone()),
+    ]);
+    assert_eq!(
+        restore_display_topology(&mut query_failure, &saved).topology,
+        TopologyOutcome::RolledBack
+    );
+    assert_eq!(query_failure.events.last(), Some(&"verify_rollback"));
+
+    let mut success = restore_io(&saved, rollback);
+    success.capture_results = VecDeque::from([Ok(saved.clone())]);
+    assert_eq!(
+        restore_display_topology(&mut success, &saved).topology,
+        TopologyOutcome::Applied
+    );
+    assert!(!success.events.contains(&"rollback"));
+}
+
+#[test]
+fn display_restore_successfully_verifies_defaulted_fields() {
+    let mut requested = entry("A", 0, true);
+    requested.mode_width = 0;
+    requested.mode_height = 0;
+    requested.orientation = 0;
+    requested.scaling = 0;
+    requested.refresh_rate_millihz = 0;
+    let saved = DisplaySnapshot {
+        entries: vec![requested],
+    };
+    let mut rollback_entry = entry("A", 0, true);
+    rollback_entry.bounds.width = 1280;
+    let mut io = restore_io(
+        &saved,
+        DisplaySnapshot {
+            entries: vec![rollback_entry],
+        },
+    );
+    io.capture_results = VecDeque::from([Ok(DisplaySnapshot {
+        entries: vec![entry("A", 0, true)],
+    })]);
+
+    assert_eq!(
+        restore_display_topology(&mut io, &saved).topology,
+        TopologyOutcome::Applied
+    );
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires an interactive Windows desktop and may validate display configuration"]
@@ -363,8 +761,8 @@ fn live_windows_display_capture_returns_extended_snapshot() {
     use polterdesk::layout::display::{DisplayBackend, WindowsDisplayBackend};
 
     let mut backend = WindowsDisplayBackend::new();
-    let snapshot = backend.capture(false).unwrap();
-    assert!(!snapshot.entries.is_empty());
+    let capture = backend.capture(false).unwrap();
+    assert!(!capture.snapshot.entries.is_empty());
 }
 
 #[cfg(windows)]
@@ -374,7 +772,7 @@ fn live_windows_noop_restore_is_already_matching() {
     use polterdesk::layout::display::{DisplayBackend, WindowsDisplayBackend};
 
     let mut backend = WindowsDisplayBackend::new();
-    let snapshot = backend.capture(false).unwrap();
-    let report = backend.restore(&snapshot, false);
+    let capture = backend.capture(false).unwrap();
+    let report = backend.restore(&capture.snapshot, false);
     assert_eq!(report.topology, TopologyOutcome::AlreadyMatching);
 }

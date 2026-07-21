@@ -68,6 +68,34 @@ pub trait DpiBackend {
     fn set_relative_step(&mut self, display: &Self::DisplayId, step: i32) -> Result<(), String>;
 }
 
+/// Capture a driver-reported relative step without making topology capture fail.
+pub fn capture_dpi_relative_step<B: DpiBackend>(
+    backend: &mut B,
+    display: &B::DisplayId,
+    monitor: &MonitorFingerprint,
+) -> (Option<i32>, Option<String>) {
+    let result = backend.query_range(display).and_then(|range| {
+        validate_dpi_relative_step(range, range.current)?;
+        Ok(range.current)
+    });
+    match result {
+        Ok(step) => (Some(step), None),
+        Err(error) => {
+            let name = if monitor.friendly_name.is_empty() {
+                "display"
+            } else {
+                &monitor.friendly_name
+            };
+            (
+                None,
+                Some(format!(
+                    "experimental DPI capture for {name} failed: {error}"
+                )),
+            )
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WindowsDpiBackend;
 

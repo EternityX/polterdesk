@@ -1,6 +1,6 @@
 //! Safe display-topology planning and a thin Windows CCD backend.
 
-use super::dpi::{restore_saved_dpi_step, DpiBackend, WindowsDpiBackend};
+use super::dpi::{capture_dpi_relative_step, restore_saved_dpi_step, WindowsDpiBackend};
 use super::{
     match_monitors, validate_extended_layout, DisplayEntry, DisplaySnapshot, LayoutValidationError,
     MonitorFingerprint, MonitorMatchError, RestoreReport, TopologyOutcome,
@@ -16,14 +16,12 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_0,
-    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_0, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
     DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_SCALING, DISPLAYCONFIG_SOURCE_MODE,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TARGET_MODE,
-    DISPLAYCONFIG_TARGET_PREFERRED_MODE, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
-    QDC_VIRTUAL_MODE_AWARE, QDC_VIRTUAL_REFRESH_RATE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS, SDC_APPLY,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QDC_VIRTUAL_MODE_AWARE,
+    QDC_VIRTUAL_REFRESH_RATE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS, SDC_ALLOW_CHANGES, SDC_APPLY,
     SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SDC_VIRTUAL_MODE_AWARE,
     SDC_VIRTUAL_REFRESH_RATE_AWARE, SET_DISPLAY_CONFIG_FLAGS,
 };
@@ -31,7 +29,9 @@ use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROP_TYP
 use windows::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, LUID, POINTL,
 };
-use windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_ACTIVE;
+use windows::Win32::Graphics::Gdi::{
+    DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_BINARY, REG_VALUE_TYPE,
 };
@@ -66,12 +66,132 @@ pub struct SynthesizedPath {
     pub entry: DisplayEntry,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshRational {
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayModePlan {
+    pub source_width: u32,
+    pub source_height: u32,
+    pub rotation: u32,
+    pub scaling: Option<i32>,
+    pub path_refresh: Option<RefreshRational>,
+    pub supplies_target_mode: bool,
+}
+
+pub fn plan_display_mode(entry: &DisplayEntry) -> Result<DisplayModePlan, DisplayError> {
+    let source_width = positive_dimension(entry.mode_width, entry.bounds.width, "width")?;
+    let source_height = positive_dimension(entry.mode_height, entry.bounds.height, "height")?;
+    let rotation = if entry.orientation == 0 {
+        1
+    } else {
+        entry.orientation
+    };
+    saved_rotation(rotation)?;
+    let scaling = if entry.scaling == 0 {
+        None
+    } else {
+        saved_scaling(entry.scaling)?;
+        Some(entry.scaling)
+    };
+    let path_refresh = (entry.refresh_rate_millihz != 0).then(|| {
+        let divisor = greatest_common_divisor(entry.refresh_rate_millihz, 1000);
+        RefreshRational {
+            numerator: entry.refresh_rate_millihz / divisor,
+            denominator: 1000 / divisor,
+        }
+    });
+    Ok(DisplayModePlan {
+        source_width,
+        source_height,
+        rotation,
+        scaling,
+        path_refresh,
+        supplies_target_mode: false,
+    })
+}
+
+fn greatest_common_divisor(mut first: u32, mut second: u32) -> u32 {
+    while second != 0 {
+        (first, second) = (second, first % second);
+    }
+    first.max(1)
+}
+
+pub fn source_mode_index_from_raw(path_flags: u32, raw: u32) -> u32 {
+    if path_flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
+        raw >> 16
+    } else {
+        raw
+    }
+}
+
+pub fn source_mode_index_candidates(path_flags: u32, raw: u32) -> [Option<u32>; 2] {
+    let primary = source_mode_index_from_raw(path_flags, raw);
+    if path_flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE == 0
+        && raw & 0xffff == u32::from(u16::MAX)
+        && raw >> 16 != u32::from(u16::MAX)
+    {
+        // Some Windows 11 QDC_VIRTUAL_MODE_AWARE implementations have been observed returning
+        // the packed form without setting the per-path support flag. Try the documented full-width
+        // interpretation first, then only this unambiguous packed sentinel form.
+        [Some(primary), Some(raw >> 16)]
+    } else {
+        [Some(primary), None]
+    }
+}
+
+pub fn source_mode_index_raw(path_flags: u32, index: u32) -> Result<u32, DisplayError> {
+    if path_flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
+        let index = u16::try_from(index)
+            .map_err(|_| DisplayError::Platform("source mode index exceeds u16".into()))?;
+        Ok(u32::from(u16::MAX) | (u32::from(index) << 16))
+    } else {
+        Ok(index)
+    }
+}
+
+pub fn target_mode_index_raw(path_flags: u32, index: Option<u32>) -> Result<u32, DisplayError> {
+    match (
+        path_flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0,
+        index,
+    ) {
+        (true, Some(index)) => {
+            let index = u16::try_from(index)
+                .map_err(|_| DisplayError::Platform("target mode index exceeds u16".into()))?;
+            Ok(u32::from(u16::MAX) | (u32::from(index) << 16))
+        }
+        (false, Some(index)) => Ok(index),
+        (_, None) => Ok(u32::MAX),
+    }
+}
+
+pub fn read_path_source_mode_indices(path: &DISPLAYCONFIG_PATH_INFO) -> [Option<u32>; 2] {
+    // SAFETY: Reading either union view as the common u32 storage is valid.
+    let raw = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+    source_mode_index_candidates(path.flags, raw)
+}
+
+pub fn set_path_mode_indices(
+    path: &mut DISPLAYCONFIG_PATH_INFO,
+    source_index: u32,
+    target_index: Option<u32>,
+) -> Result<(), DisplayError> {
+    path.sourceInfo.Anonymous.modeInfoIdx = source_mode_index_raw(path.flags, source_index)?;
+    path.targetInfo.Anonymous.modeInfoIdx = target_mode_index_raw(path.flags, target_index)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayError {
     MonitorSet(MonitorMatchError),
     InvalidSavedLayout(LayoutValidationError),
     NoViablePath { saved_index: usize },
     NoUniqueSourceAssignment,
+    AssignmentLimitExceeded { limit: usize },
     CloneTopology,
     MissingSourceMode { source_id: u32 },
     MissingEdid { monitor_device_path: String },
@@ -94,6 +214,9 @@ impl fmt::Display for DisplayError {
                     formatter,
                     "current paths cannot provide one unique source per monitor"
                 )
+            }
+            Self::AssignmentLimitExceeded { limit } => {
+                write!(formatter, "display path assignment exceeded limit {limit}")
             }
             Self::CloneTopology => write!(formatter, "cloned display topology is unsupported"),
             Self::MissingSourceMode { source_id } => {
@@ -129,6 +252,18 @@ pub fn synthesize_display_paths(
     saved: &DisplaySnapshot,
     current: &[CurrentMonitor],
 ) -> Result<Vec<SynthesizedPath>, DisplayError> {
+    synthesize_display_path_candidates(saved, current)?
+        .into_iter()
+        .next()
+        .ok_or(DisplayError::NoUniqueSourceAssignment)
+}
+
+const MAX_PATH_ASSIGNMENTS: usize = 256;
+
+pub fn synthesize_display_path_candidates(
+    saved: &DisplaySnapshot,
+    current: &[CurrentMonitor],
+) -> Result<Vec<Vec<SynthesizedPath>>, DisplayError> {
     validate_extended_layout(&saved.entries)?;
     let saved_fingerprints: Vec<_> = saved
         .entries
@@ -161,28 +296,47 @@ pub fn synthesize_display_paths(
 
     let mut selected = vec![None; saved.entries.len()];
     let mut used_sources = HashSet::new();
-    if !assign_unique_paths(0, &candidates, &mut used_sources, &mut selected) {
+    let mut assignments = Vec::new();
+    enumerate_unique_paths(
+        0,
+        &candidates,
+        &mut used_sources,
+        &mut selected,
+        &mut assignments,
+    )?;
+    if assignments.is_empty() {
         return Err(DisplayError::NoUniqueSourceAssignment);
     }
-
-    Ok(selected
+    Ok(assignments
         .into_iter()
-        .enumerate()
-        .map(|(saved_index, identity)| SynthesizedPath {
-            identity: identity.expect("assignment is complete after successful search"),
-            entry: saved.entries[saved_index].clone(),
+        .map(|selected| {
+            selected
+                .into_iter()
+                .enumerate()
+                .map(|(saved_index, identity)| SynthesizedPath {
+                    identity: identity.expect("enumerated assignment is complete"),
+                    entry: saved.entries[saved_index].clone(),
+                })
+                .collect()
         })
         .collect())
 }
 
-fn assign_unique_paths(
+fn enumerate_unique_paths(
     candidate_index: usize,
     candidates: &[(usize, Vec<CurrentPath>)],
     used_sources: &mut HashSet<(i64, u32)>,
     selected: &mut [Option<PathIdentity>],
-) -> bool {
+    assignments: &mut Vec<Vec<Option<PathIdentity>>>,
+) -> Result<(), DisplayError> {
     let Some((saved_index, paths)) = candidates.get(candidate_index) else {
-        return true;
+        if assignments.len() == MAX_PATH_ASSIGNMENTS {
+            return Err(DisplayError::AssignmentLimitExceeded {
+                limit: MAX_PATH_ASSIGNMENTS,
+            });
+        }
+        assignments.push(selected.to_vec());
+        return Ok(());
     };
 
     for path in paths {
@@ -191,13 +345,17 @@ fn assign_unique_paths(
             continue;
         }
         selected[*saved_index] = Some(path.identity);
-        if assign_unique_paths(candidate_index + 1, candidates, used_sources, selected) {
-            return true;
-        }
+        enumerate_unique_paths(
+            candidate_index + 1,
+            candidates,
+            used_sources,
+            selected,
+            assignments,
+        )?;
         selected[*saved_index] = None;
         used_sources.remove(&source);
     }
-    false
+    Ok(())
 }
 
 /// Compare port-independent canonical topology, tolerating current path order and IDs.
@@ -230,13 +388,34 @@ pub fn canonical_layout_matches(saved: &DisplaySnapshot, current: &DisplaySnapsh
 }
 
 fn topology_fields_match(saved: &DisplayEntry, current: &DisplayEntry) -> bool {
+    let saved_width = if saved.mode_width == 0 {
+        u32::try_from(saved.bounds.width).ok()
+    } else {
+        Some(saved.mode_width)
+    };
+    let saved_height = if saved.mode_height == 0 {
+        u32::try_from(saved.bounds.height).ok()
+    } else {
+        Some(saved.mode_height)
+    };
+    let saved_rotation = if saved.orientation == 0 {
+        1
+    } else {
+        saved.orientation
+    };
+    let current_rotation = if current.orientation == 0 {
+        1
+    } else {
+        current.orientation
+    };
     saved.bounds == current.bounds
         && saved.is_primary == current.is_primary
-        && saved.mode_width == current.mode_width
-        && saved.mode_height == current.mode_height
-        && saved.orientation == current.orientation
-        && saved.refresh_rate_millihz == current.refresh_rate_millihz
-        && saved.scaling == current.scaling
+        && saved_width == Some(current.mode_width)
+        && saved_height == Some(current.mode_height)
+        && saved_rotation == current_rotation
+        && (saved.refresh_rate_millihz == 0
+            || saved.refresh_rate_millihz == current.refresh_rate_millihz)
+        && (saved.scaling == 0 || saved.scaling == current.scaling)
 }
 
 /// Raw rollback data plus its port-independent canonical representation.
@@ -287,17 +466,32 @@ pub fn restore_display_topology<B: DisplayConfigIo>(
             return report;
         }
     };
-    let paths = match synthesize_display_paths(saved, &current) {
-        Ok(paths) => paths,
+    let candidates = match synthesize_display_path_candidates(saved, &current) {
+        Ok(candidates) => candidates,
         Err(error) => {
             report.topology = TopologyOutcome::Skipped(error.to_string());
             return report;
         }
     };
-    if let Err(error) = backend.validate(&paths) {
-        report.topology = TopologyOutcome::Failed(format!("display validation failed: {error}"));
-        return report;
+    let mut validation_errors = Vec::new();
+    let mut validated = None;
+    for candidate in candidates {
+        match backend.validate(&candidate) {
+            Ok(()) => {
+                validated = Some(candidate);
+                break;
+            }
+            Err(error) => validation_errors.push(error.to_string()),
+        }
     }
+    let Some(paths) = validated else {
+        report.topology = TopologyOutcome::Failed(format!(
+            "all {} display path candidates failed validation: {}",
+            validation_errors.len(),
+            validation_errors.join("; ")
+        ));
+        return report;
+    };
     if let Err(error) = backend.apply_and_save(&paths) {
         report.topology = TopologyOutcome::Failed(format!("display apply failed: {error}"));
         return report;
@@ -313,7 +507,20 @@ pub fn restore_display_topology<B: DisplayConfigIo>(
     };
     report.warnings.push(mismatch.clone());
     match backend.rollback(&rollback.raw) {
-        Ok(()) => report.topology = TopologyOutcome::RolledBack,
+        Ok(()) => match backend.capture_canonical_active() {
+            Ok(actual) if canonical_layout_matches(&rollback.canonical, &actual) => {
+                report.topology = TopologyOutcome::RolledBack
+            }
+            Ok(_) => {
+                report.topology =
+                    TopologyOutcome::Failed(format!("{mismatch}; rollback verification mismatch"))
+            }
+            Err(error) => {
+                report.topology = TopologyOutcome::Failed(format!(
+                    "{mismatch}; rollback verification query failed: {error}"
+                ))
+            }
+        },
         Err(error) => {
             report.topology =
                 TopologyOutcome::Failed(format!("{mismatch}; rollback failed: {error}"))
@@ -323,8 +530,14 @@ pub fn restore_display_topology<B: DisplayConfigIo>(
 }
 
 /// Public backend used by the layout service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayCapture {
+    pub snapshot: DisplaySnapshot,
+    pub warnings: Vec<String>,
+}
+
 pub trait DisplayBackend {
-    fn capture(&mut self, experimental_dpi: bool) -> Result<DisplaySnapshot, DisplayError>;
+    fn capture(&mut self, experimental_dpi: bool) -> Result<DisplayCapture, DisplayError>;
     fn current_monitors(&mut self) -> Result<Vec<MonitorFingerprint>, DisplayError>;
     fn restore(&mut self, saved: &DisplaySnapshot, experimental_dpi: bool) -> RestoreReport;
 }
@@ -342,7 +555,7 @@ impl WindowsDisplayBackend {
 }
 
 impl DisplayBackend for WindowsDisplayBackend {
-    fn capture(&mut self, experimental_dpi: bool) -> Result<DisplaySnapshot, DisplayError> {
+    fn capture(&mut self, experimental_dpi: bool) -> Result<DisplayCapture, DisplayError> {
         self.ccd.capture_active_snapshot(experimental_dpi)
     }
 
@@ -398,9 +611,9 @@ impl WindowsCcd {
     fn capture_active_snapshot(
         &mut self,
         experimental_dpi: bool,
-    ) -> Result<DisplaySnapshot, DisplayError> {
+    ) -> Result<DisplayCapture, DisplayError> {
         let topology = query_ccd_topology(QDC_ONLY_ACTIVE_PATHS)?;
-        topology_to_snapshot(&topology, experimental_dpi)
+        topology_to_capture(&topology, experimental_dpi)
     }
 
     fn build_supplied_config(
@@ -412,7 +625,7 @@ impl WindowsCcd {
             .as_ref()
             .ok_or_else(|| DisplayError::Platform("all-path query was not retained".into()))?;
         let mut paths = Vec::with_capacity(assignments.len());
-        let mut modes = Vec::with_capacity(assignments.len() * 2);
+        let mut modes = Vec::with_capacity(assignments.len());
 
         for assignment in assignments {
             let mut path = topology
@@ -427,16 +640,7 @@ impl WindowsCcd {
                     ))
                 })?;
 
-            let width = positive_dimension(
-                assignment.entry.mode_width,
-                assignment.entry.bounds.width,
-                "width",
-            )?;
-            let height = positive_dimension(
-                assignment.entry.mode_height,
-                assignment.entry.bounds.height,
-                "height",
-            )?;
+            let plan = plan_display_mode(&assignment.entry)?;
             let source_index = u32::try_from(modes.len())
                 .map_err(|_| DisplayError::Platform("too many CCD modes".into()))?;
             modes.push(DISPLAYCONFIG_MODE_INFO {
@@ -445,8 +649,8 @@ impl WindowsCcd {
                 adapterId: path.sourceInfo.adapterId,
                 Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
                     sourceMode: DISPLAYCONFIG_SOURCE_MODE {
-                        width,
-                        height,
+                        width: plan.source_width,
+                        height: plan.source_height,
                         pixelFormat: source_pixel_format(topology, &path),
                         position: POINTL {
                             x: assignment.entry.bounds.x,
@@ -456,30 +660,17 @@ impl WindowsCcd {
                 },
             });
 
-            let target_mode = compatible_target_mode(topology, &path, &assignment.entry)?;
-            let target_index = u32::try_from(modes.len())
-                .map_err(|_| DisplayError::Platform("too many CCD modes".into()))?;
-            modes.push(DISPLAYCONFIG_MODE_INFO {
-                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
-                id: path.targetInfo.id,
-                adapterId: path.targetInfo.adapterId,
-                Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
-                    targetMode: target_mode,
-                },
-            });
-
-            set_source_mode_index(&mut path, source_index, topology.awareness)?;
-            set_target_mode_index(&mut path, target_index, topology.awareness)?;
+            set_path_mode_indices(&mut path, source_index, None)?;
             path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
             path.targetInfo.targetAvailable = true.into();
-            path.targetInfo.rotation = saved_rotation(assignment.entry.orientation)?;
-            if assignment.entry.scaling != 0 {
-                path.targetInfo.scaling = saved_scaling(assignment.entry.scaling)?;
+            path.targetInfo.rotation = DISPLAYCONFIG_ROTATION(plan.rotation as i32);
+            if let Some(scaling) = plan.scaling {
+                path.targetInfo.scaling = DISPLAYCONFIG_SCALING(scaling);
             }
-            if assignment.entry.refresh_rate_millihz != 0 {
+            if let Some(refresh) = plan.path_refresh {
                 path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
-                    Numerator: assignment.entry.refresh_rate_millihz,
-                    Denominator: 1000,
+                    Numerator: refresh.numerator,
+                    Denominator: refresh.denominator,
                 };
             }
             paths.push(path);
@@ -548,7 +739,7 @@ impl DisplayConfigIo for WindowsCcd {
         &mut self,
     ) -> Result<RollbackTopology<Self::RawTopology>, DisplayError> {
         let raw = query_ccd_topology(QDC_ONLY_ACTIVE_PATHS)?;
-        let canonical = topology_to_snapshot(&raw, false)?;
+        let canonical = topology_to_capture(&raw, false)?.snapshot;
         Ok(RollbackTopology { raw, canonical })
     }
 
@@ -605,7 +796,7 @@ impl DisplayConfigIo for WindowsCcd {
     }
 
     fn capture_canonical_active(&mut self) -> Result<DisplaySnapshot, DisplayError> {
-        self.capture_active_snapshot(false)
+        Ok(self.capture_active_snapshot(false)?.snapshot)
     }
 
     fn rollback(&mut self, topology: &Self::RawTopology) -> Result<(), DisplayError> {
@@ -695,11 +886,12 @@ fn query_ccd_with_flags(
     ))
 }
 
-fn topology_to_snapshot(
+fn topology_to_capture(
     topology: &CcdTopology,
     experimental_dpi: bool,
-) -> Result<DisplaySnapshot, DisplayError> {
+) -> Result<DisplayCapture, DisplayError> {
     let mut entries = Vec::with_capacity(topology.paths.len());
+    let mut warnings = Vec::new();
     let mut sources = HashSet::new();
     let mut dpi = WindowsDpiBackend;
     for path in &topology.paths {
@@ -714,13 +906,11 @@ fn topology_to_snapshot(
         let target = target_device_name(path)?;
         let monitor = fingerprint_from_target(&target)?;
         let dpi_relative_step = if experimental_dpi {
-            Some(
-                dpi.query_range(&identity)
-                    .map_err(|error| {
-                        DisplayError::Platform(format!("DPI capture failed: {error}"))
-                    })?
-                    .current,
-            )
+            let (step, warning) = capture_dpi_relative_step(&mut dpi, &identity, &monitor);
+            if let Some(warning) = warning {
+                warnings.push(warning);
+            }
+            step
         } else {
             None
         };
@@ -748,7 +938,10 @@ fn topology_to_snapshot(
         LayoutValidationError::DuplicateSource { .. } => DisplayError::CloneTopology,
         other => DisplayError::InvalidSavedLayout(other),
     })?;
-    Ok(DisplaySnapshot { entries })
+    Ok(DisplayCapture {
+        snapshot: DisplaySnapshot { entries },
+        warnings,
+    })
 }
 
 fn query_flags(
@@ -766,7 +959,10 @@ fn query_flags(
 }
 
 fn set_flags(awareness: CcdAwareness, apply: bool) -> SET_DISPLAY_CONFIG_FLAGS {
-    let mut flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG.0;
+    // The target mode is deliberately omitted because the profile does not persist physical
+    // signal timing. ALLOW_CHANGES lets CCD select only the cofunctional target timing; canonical
+    // post-apply verification still enforces source geometry, rotation, scaling, and path refresh.
+    let mut flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG.0 | SDC_ALLOW_CHANGES.0;
     flags |= if apply { SDC_APPLY.0 } else { SDC_VALIDATE.0 };
     if apply {
         flags |= SDC_SAVE_TO_DATABASE.0;
@@ -828,67 +1024,21 @@ fn source_mode(
     topology: &CcdTopology,
     path: &DISPLAYCONFIG_PATH_INFO,
 ) -> Result<DISPLAYCONFIG_SOURCE_MODE, DisplayError> {
-    let index = source_mode_index(path, topology.awareness);
-    let mode = topology
-        .modes
-        .get(index as usize)
-        .ok_or(DisplayError::MissingSourceMode {
-            source_id: path.sourceInfo.id,
-        })?;
-    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-        || mode.id != path.sourceInfo.id
-        || !same_luid(mode.adapterId, path.sourceInfo.adapterId)
-    {
-        return Err(DisplayError::MissingSourceMode {
-            source_id: path.sourceInfo.id,
-        });
-    }
-    // SAFETY: infoType was checked to be SOURCE immediately above.
-    Ok(unsafe { mode.Anonymous.sourceMode })
-}
-
-fn source_mode_index(path: &DISPLAYCONFIG_PATH_INFO, awareness: CcdAwareness) -> u32 {
-    // SAFETY: Both union views are defined by DISPLAYCONFIG_PATH_SOURCE_INFO. When virtual-mode
-    // aware, sourceModeInfoIdx occupies the high 16 bits of the documented packed view.
-    unsafe {
-        if awareness.virtual_mode {
-            path.sourceInfo.Anonymous.Anonymous._bitfield >> 16
-        } else {
-            path.sourceInfo.Anonymous.modeInfoIdx
+    for index in read_path_source_mode_indices(path).into_iter().flatten() {
+        let Some(mode) = topology.modes.get(index as usize) else {
+            continue;
+        };
+        if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            && mode.id == path.sourceInfo.id
+            && same_luid(mode.adapterId, path.sourceInfo.adapterId)
+        {
+            // SAFETY: infoType was checked to be SOURCE immediately above.
+            return Ok(unsafe { mode.Anonymous.sourceMode });
         }
     }
-}
-
-fn set_source_mode_index(
-    path: &mut DISPLAYCONFIG_PATH_INFO,
-    index: u32,
-    awareness: CcdAwareness,
-) -> Result<(), DisplayError> {
-    if awareness.virtual_mode {
-        let index = u16::try_from(index)
-            .map_err(|_| DisplayError::Platform("source mode index exceeds u16".into()))?;
-        path.sourceInfo.Anonymous.Anonymous._bitfield =
-            u32::from(u16::MAX) | (u32::from(index) << 16);
-    } else {
-        path.sourceInfo.Anonymous.modeInfoIdx = index;
-    }
-    Ok(())
-}
-
-fn set_target_mode_index(
-    path: &mut DISPLAYCONFIG_PATH_INFO,
-    index: u32,
-    awareness: CcdAwareness,
-) -> Result<(), DisplayError> {
-    if awareness.virtual_mode {
-        let index = u16::try_from(index)
-            .map_err(|_| DisplayError::Platform("target mode index exceeds u16".into()))?;
-        path.targetInfo.Anonymous.Anonymous._bitfield =
-            u32::from(u16::MAX) | (u32::from(index) << 16);
-    } else {
-        path.targetInfo.Anonymous.modeInfoIdx = index;
-    }
-    Ok(())
+    Err(DisplayError::MissingSourceMode {
+        source_id: path.sourceInfo.id,
+    })
 }
 
 fn source_pixel_format(
@@ -963,91 +1113,6 @@ fn target_device_name(
         )));
     }
     Ok(packet)
-}
-
-fn target_preferred_mode(
-    path: &DISPLAYCONFIG_PATH_INFO,
-) -> Result<DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayError> {
-    let mut packet = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
-            size: u32::try_from(size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>())
-                .map_err(|_| DisplayError::Platform("preferred-mode packet overflow".into()))?,
-            adapterId: path.targetInfo.adapterId,
-            id: path.targetInfo.id,
-        },
-        ..Default::default()
-    };
-    // SAFETY: The repr(C) SDK packet has a valid header and exact size.
-    let result = unsafe { DisplayConfigGetDeviceInfo(&mut packet.header) };
-    if result != 0 {
-        return Err(DisplayError::Platform(format!(
-            "DisplayConfigGetDeviceInfo(preferred mode) returned {result}"
-        )));
-    }
-    Ok(packet)
-}
-
-fn compatible_target_mode(
-    topology: &CcdTopology,
-    path: &DISPLAYCONFIG_PATH_INFO,
-    saved: &DisplayEntry,
-) -> Result<DISPLAYCONFIG_TARGET_MODE, DisplayError> {
-    if let Some(mode) = current_target_mode(topology, path) {
-        if target_mode_matches(mode, saved) {
-            return Ok(mode);
-        }
-    }
-    let preferred = target_preferred_mode(path)?;
-    if target_mode_matches(preferred.targetMode, saved) {
-        return Ok(preferred.targetMode);
-    }
-    Err(DisplayError::Platform(format!(
-        "current target {} has no known compatible timing for {}x{} at {} mHz",
-        path.targetInfo.id, saved.mode_width, saved.mode_height, saved.refresh_rate_millihz
-    )))
-}
-
-fn current_target_mode(
-    topology: &CcdTopology,
-    path: &DISPLAYCONFIG_PATH_INFO,
-) -> Option<DISPLAYCONFIG_TARGET_MODE> {
-    // SAFETY: The active union representation is selected by the query awareness flags. In the
-    // virtual-aware representation targetModeInfoIdx occupies the high 16 bits.
-    let index = unsafe {
-        if topology.awareness.virtual_mode {
-            path.targetInfo.Anonymous.Anonymous._bitfield >> 16
-        } else {
-            path.targetInfo.Anonymous.modeInfoIdx
-        }
-    };
-    if index == u32::MAX || index == u32::from(u16::MAX) {
-        return None;
-    }
-    let mode = topology.modes.get(index as usize)?;
-    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
-        || mode.id != path.targetInfo.id
-        || !same_luid(mode.adapterId, path.targetInfo.adapterId)
-    {
-        return None;
-    }
-    // SAFETY: infoType was checked to be TARGET immediately above.
-    Some(unsafe { mode.Anonymous.targetMode })
-}
-
-fn target_mode_matches(mode: DISPLAYCONFIG_TARGET_MODE, saved: &DisplayEntry) -> bool {
-    let signal = mode.targetVideoSignalInfo;
-    let (expected_width, expected_height) = if matches!(saved.orientation, 2 | 4) {
-        (saved.mode_height, saved.mode_width)
-    } else {
-        (saved.mode_width, saved.mode_height)
-    };
-    let size_matches = saved.mode_width == 0
-        || saved.mode_height == 0
-        || (signal.activeSize.cx == expected_width && signal.activeSize.cy == expected_height);
-    let refresh_matches = saved.refresh_rate_millihz == 0
-        || refresh_millihz(signal.vSyncFreq) == saved.refresh_rate_millihz;
-    size_matches && refresh_matches
 }
 
 fn fingerprint_from_target(

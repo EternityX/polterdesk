@@ -1,6 +1,6 @@
 use polterdesk::layout::dpi::{
-    restore_saved_dpi_step, validate_dpi_relative_step, DpiBackend, DpiScaleRange,
-    DPI_GET_PACKET_SIZE, DPI_SET_PACKET_SIZE,
+    capture_dpi_relative_step, restore_saved_dpi_step, validate_dpi_relative_step, DpiBackend,
+    DpiScaleRange, DPI_GET_PACKET_SIZE, DPI_SET_PACKET_SIZE,
 };
 use polterdesk::layout::{DpiOutcome, MonitorFingerprint};
 
@@ -82,4 +82,74 @@ fn dpi_restore_sets_only_supported_saved_step_and_is_warning_only() {
     assert!(matches!(outcome, DpiOutcome::Failed(_)));
     assert_eq!(unsupported.set_steps, Vec::<i32>::new());
     assert_eq!(warnings.len(), 1);
+}
+
+#[test]
+fn dpi_capture_query_error_or_malformed_range_preserves_topology_with_warning() {
+    let monitor = MonitorFingerprint {
+        friendly_name: "Panel".into(),
+        ..Default::default()
+    };
+    let mut query_error = FakeDpi {
+        range: Err("packet unsupported".into()),
+        set_result: Ok(()),
+        set_steps: Vec::new(),
+    };
+    let (step, warning) = capture_dpi_relative_step(&mut query_error, &7, &monitor);
+    assert_eq!(step, None);
+    assert!(warning.unwrap().contains("packet unsupported"));
+
+    let mut malformed = FakeDpi {
+        range: Ok(DpiScaleRange {
+            minimum: 2,
+            current: 0,
+            maximum: -1,
+        }),
+        set_result: Ok(()),
+        set_steps: Vec::new(),
+    };
+    let (step, warning) = capture_dpi_relative_step(&mut malformed, &7, &monitor);
+    assert_eq!(step, None);
+    assert!(warning.unwrap().contains("invalid DPI range"));
+}
+
+#[test]
+fn dpi_restore_covers_query_setter_and_already_current_branches() {
+    let monitor = MonitorFingerprint::default();
+    let mut query_error = FakeDpi {
+        range: Err("query rejected".into()),
+        set_result: Ok(()),
+        set_steps: Vec::new(),
+    };
+    let (outcome, warnings) = restore_saved_dpi_step(&mut query_error, &7, &monitor, 1);
+    assert!(matches!(outcome, DpiOutcome::Failed(_)));
+    assert_eq!(warnings.len(), 1);
+
+    let mut setter_error = FakeDpi {
+        range: Ok(DpiScaleRange {
+            minimum: -1,
+            current: 0,
+            maximum: 2,
+        }),
+        set_result: Err("set rejected".into()),
+        set_steps: Vec::new(),
+    };
+    let (outcome, warnings) = restore_saved_dpi_step(&mut setter_error, &7, &monitor, 1);
+    assert!(matches!(outcome, DpiOutcome::Failed(_)));
+    assert_eq!(setter_error.set_steps, vec![1]);
+    assert_eq!(warnings.len(), 1);
+
+    let mut already_current = FakeDpi {
+        range: Ok(DpiScaleRange {
+            minimum: -1,
+            current: 1,
+            maximum: 2,
+        }),
+        set_result: Ok(()),
+        set_steps: Vec::new(),
+    };
+    let (outcome, warnings) = restore_saved_dpi_step(&mut already_current, &7, &monitor, 1);
+    assert_eq!(outcome, DpiOutcome::Applied);
+    assert!(warnings.is_empty());
+    assert!(already_current.set_steps.is_empty());
 }
