@@ -84,6 +84,31 @@ fn layout_store_preserves_invalid_json_as_timestamped_corrupt_file() {
 }
 
 #[test]
+fn layout_store_preserves_invalid_utf8_as_timestamped_corrupt_file() {
+    let path = temp_store_path();
+    let invalid_utf8 = b"{\xff}";
+    std::fs::write(&path, invalid_utf8).unwrap();
+
+    let loaded = LayoutProfileStore::load_from(&path).unwrap();
+
+    assert_eq!(loaded, LayoutProfileStore::default());
+    assert!(!path.exists());
+    let corrupt_path = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|entry| {
+            entry
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("display-layouts.corrupt-")
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(corrupt_path).unwrap(), invalid_utf8);
+}
+
+#[test]
 fn layout_store_rejects_unsupported_schema_without_altering_file() {
     let path = temp_store_path();
     let future_store = br#"{"schema_version":2,"future_field":{"must":"survive"},"profiles":[]}"#;

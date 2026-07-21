@@ -33,13 +33,13 @@ impl LayoutProfileStore {
     /// Loads a store, preserving malformed JSON for diagnosis and returning an empty store.
     pub fn load_from(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let contents = match fs::read_to_string(path) {
+        let contents = match fs::read(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
 
-        match serde_json::from_str::<Self>(&contents) {
+        match serde_json::from_slice::<Self>(&contents) {
             Ok(store) if store.schema_version == STORE_SCHEMA_VERSION => Ok(store),
             Ok(store) => Err(unsupported_schema_error(store.schema_version)),
             Err(_) => {
