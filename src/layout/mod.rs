@@ -5,6 +5,7 @@ pub mod dpi;
 pub mod matching;
 pub mod model;
 pub mod store;
+pub mod windows;
 
 pub use matching::{match_monitors, MonitorMatch, MonitorMatchError};
 pub use model::*;

@@ -84,6 +84,10 @@ pub struct DisplaySnapshot {
 /// Identity used to find an already-open window during restoration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowIdentity {
+    /// Capture-time HWND. It is only a hint and is accepted during restore when the process
+    /// identifier and process creation time still identify the same live process instance.
+    #[serde(default)]
+    pub hwnd_hint: u64,
     #[serde(default)]
     pub executable_path: String,
     #[serde(default)]
