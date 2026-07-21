@@ -200,6 +200,9 @@ pub struct RestoreReport {
     pub restored_windows: usize,
     #[serde(default)]
     pub skipped_windows: Vec<SkippedWindow>,
+    /// Placements that may have been posted/applied but could not be verified safely.
+    #[serde(default)]
+    pub indeterminate_windows: Vec<SkippedWindow>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -211,6 +214,7 @@ impl Default for RestoreReport {
             dpi: DpiOutcome::NotRequested,
             restored_windows: 0,
             skipped_windows: Vec::new(),
+            indeterminate_windows: Vec::new(),
             warnings: Vec::new(),
         }
     }

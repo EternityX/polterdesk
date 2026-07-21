@@ -1,8 +1,9 @@
 use polterdesk::layout::windows::{
-    assign_duplicate_ordinals, capture_window_snapshots, is_window_eligible,
-    placement_preserves_focus_and_z, placement_show_command, restore_window_snapshots,
-    revalidated_window_identity_matches, workspace_to_screen, EligibilityFacts, LiveMonitor,
-    LiveWindow, MatchOutcome, PlacementSafetySnapshot, WindowError, WindowRestoreIo,
+    assign_duplicate_ordinals, capture_window_snapshots, is_shell_or_system_window,
+    is_window_eligible, placement_preserves_focus_and_z, placement_show_command,
+    restore_window_snapshots, revalidated_window_identity_matches, workspace_to_screen,
+    EligibilityFacts, LiveMonitor, LiveWindow, MatchOutcome, PlacementOutcome,
+    PlacementSafetySnapshot, ShellWindowFacts, WindowError, WindowRestoreIo,
 };
 use polterdesk::layout::{
     MonitorFingerprint, Rect, WindowGeometry, WindowIdentity, WindowSnapshot,
@@ -115,6 +116,52 @@ fn window_filter_rejects_each_unsafe_category() {
 }
 
 #[test]
+fn window_shell_classifier_covers_handles_classes_processes_and_regular_apps() {
+    let regular = ShellWindowFacts {
+        hwnd_hint: 10,
+        shell_hwnd_hint: 20,
+        desktop_hwnd_hint: 30,
+        process_id: 100,
+        executable_path: r"C:\Windows\explorer.exe",
+        class_name: "CabinetWClass",
+    };
+    assert!(!is_shell_or_system_window(regular));
+    assert!(is_shell_or_system_window(ShellWindowFacts {
+        hwnd_hint: 20,
+        ..regular
+    }));
+    assert!(is_shell_or_system_window(ShellWindowFacts {
+        process_id: 4,
+        ..regular
+    }));
+    for class_name in [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+    ] {
+        assert!(is_shell_or_system_window(ShellWindowFacts {
+            class_name,
+            ..regular
+        }));
+    }
+    for executable_path in [
+        r"C:\Windows\SystemApps\ShellExperienceHost.exe",
+        r"C:\Windows\SystemApps\StartMenuExperienceHost.exe",
+        r"C:\Windows\SystemApps\SearchHost.exe",
+        r"C:\Windows\SystemApps\TextInputHost.exe",
+    ] {
+        assert!(is_shell_or_system_window(ShellWindowFacts {
+            executable_path,
+            ..regular
+        }));
+    }
+}
+
+#[test]
 fn window_duplicate_ordinals_are_deterministic_and_path_case_insensitive() {
     let mut windows = vec![
         identity(30, 3, 300, "zeta"),
@@ -129,26 +176,22 @@ fn window_duplicate_ordinals_are_deterministic_and_path_case_insensitive() {
 }
 
 #[test]
-fn window_matching_uses_instance_then_exact_title_then_duplicate_ordinal() {
+fn window_matching_uses_instance_then_exact_title_then_unique_residual() {
     let mut saved_instance = identity(99, 44, 1234, "old title");
     saved_instance.ordinal = 2;
     let same_instance = identity(99, 44, 1234, "new title");
     let mut saved_title = identity(555, 1, 2, "unique title");
     saved_title.ordinal = 7;
     let current_title = identity(777, 8, 9, "unique title");
-    let mut duplicate_a = identity(100, 10, 10, "alpha");
-    duplicate_a.ordinal = 0;
-    let mut duplicate_b = identity(200, 20, 20, "beta");
-    duplicate_b.ordinal = 1;
-    let mut saved_duplicate = duplicate_b.clone();
-    saved_duplicate.title = "renamed".into();
+    let residual = identity(200, 20, 20, "beta");
+    let saved_residual = identity(300, 30, 30, "renamed");
     let outcomes = polterdesk::layout::windows::match_windows(
-        &[saved_instance, saved_title, saved_duplicate],
-        &[same_instance, current_title, duplicate_a, duplicate_b],
+        &[saved_instance, saved_title, saved_residual],
+        &[same_instance, current_title, residual],
     );
     assert_eq!(outcomes[0], MatchOutcome::Matched { current_index: 0 });
     assert_eq!(outcomes[1], MatchOutcome::Matched { current_index: 1 });
-    assert_eq!(outcomes[2], MatchOutcome::Matched { current_index: 3 });
+    assert_eq!(outcomes[2], MatchOutcome::Matched { current_index: 2 });
 }
 
 #[test]
@@ -208,6 +251,89 @@ fn window_matching_rejects_an_ambiguous_process_instance_hint() {
         polterdesk::layout::windows::match_windows(&[saved], &[first, second]),
         vec![MatchOutcome::Ambiguous]
     );
+}
+
+#[test]
+fn window_matching_global_instance_pass_prevents_closed_duplicate_theft() {
+    let closed = identity(10, 1, 100, "same");
+    let survivor = identity(20, 2, 200, "same");
+    let current = survivor.clone();
+
+    assert_eq!(
+        polterdesk::layout::windows::match_windows(
+            &[closed.clone(), survivor.clone()],
+            std::slice::from_ref(&current),
+        ),
+        vec![
+            MatchOutcome::Missing,
+            MatchOutcome::Matched { current_index: 0 }
+        ]
+    );
+    assert_eq!(
+        polterdesk::layout::windows::match_windows(
+            &[survivor, closed],
+            std::slice::from_ref(&current),
+        ),
+        vec![
+            MatchOutcome::Matched { current_index: 0 },
+            MatchOutcome::Missing
+        ]
+    );
+}
+
+#[test]
+fn window_matching_global_title_pass_reserves_before_renamed_residual() {
+    let saved_renamed = identity(10, 1, 100, "alpha");
+    let saved_exact = identity(20, 2, 200, "beta");
+    let current_renamed = identity(30, 3, 300, "zeta");
+    let current_exact = identity(40, 4, 400, "beta");
+
+    let first = polterdesk::layout::windows::match_windows(
+        &[saved_renamed.clone(), saved_exact.clone()],
+        &[current_renamed.clone(), current_exact.clone()],
+    );
+    let permuted = polterdesk::layout::windows::match_windows(
+        &[saved_exact, saved_renamed],
+        &[current_exact, current_renamed],
+    );
+
+    assert_eq!(
+        first,
+        vec![
+            MatchOutcome::Matched { current_index: 0 },
+            MatchOutcome::Matched { current_index: 1 },
+        ]
+    );
+    assert_eq!(
+        permuted,
+        vec![
+            MatchOutcome::Matched { current_index: 0 },
+            MatchOutcome::Matched { current_index: 1 },
+        ]
+    );
+}
+
+#[test]
+fn window_matching_all_renamed_duplicates_are_ambiguous_across_orders_and_hwnds() {
+    let saved_alpha = identity(10, 1, 100, "alpha");
+    let saved_beta = identity(20, 2, 200, "beta");
+    let current_gamma = identity(300, 30, 3000, "gamma");
+    let current_delta = identity(400, 40, 4000, "delta");
+
+    for saved in [
+        vec![saved_alpha.clone(), saved_beta.clone()],
+        vec![saved_beta.clone(), saved_alpha.clone()],
+    ] {
+        for current in [
+            vec![current_gamma.clone(), current_delta.clone()],
+            vec![current_delta.clone(), current_gamma.clone()],
+        ] {
+            assert_eq!(
+                polterdesk::layout::windows::match_windows(&saved, &current),
+                vec![MatchOutcome::Ambiguous, MatchOutcome::Ambiguous]
+            );
+        }
+    }
 }
 
 #[test]
@@ -390,10 +516,10 @@ fn window_capture_uses_definitive_owning_monitor_with_asymmetric_work_areas() {
 fn window_show_command_policy_uses_no_activate_variants_when_available() {
     assert_eq!(placement_show_command(1, 1).unwrap(), 8); // SW_SHOWNA, no state change
     assert_eq!(placement_show_command(2, 2).unwrap(), 8);
-    assert_eq!(placement_show_command(3, 3).unwrap(), 3);
+    assert!(placement_show_command(3, 3).is_err());
     assert_eq!(placement_show_command(1, 2).unwrap(), 4); // SW_SHOWNOACTIVATE
     assert_eq!(placement_show_command(2, 1).unwrap(), 7); // SW_SHOWMINNOACTIVE
-    assert_eq!(placement_show_command(3, 1).unwrap(), 3); // only maximized state command
+    assert!(placement_show_command(3, 1).is_err());
 }
 
 #[test]
@@ -459,7 +585,10 @@ struct FakeRestoreIo {
     windows: Vec<LiveWindow>,
     monitors: Vec<LiveMonitor>,
     rejected: Vec<usize>,
-    warned: Vec<usize>,
+    indeterminate: Vec<usize>,
+    focus_or_z_changed: Vec<usize>,
+    unresponsive: Vec<usize>,
+    post_identity_mismatch: Vec<usize>,
     placements: Vec<(usize, Rect, u32)>,
 }
 
@@ -470,12 +599,16 @@ impl WindowRestoreIo for FakeRestoreIo {
     fn current_monitors(&mut self) -> Result<Vec<LiveMonitor>, WindowError> {
         Ok(self.monitors.clone())
     }
+
+    fn window_responsive(&mut self, current_index: usize) -> Result<bool, WindowError> {
+        Ok(!self.unresponsive.contains(&current_index))
+    }
     fn set_window_placement(
         &mut self,
         current_index: usize,
         normal_position: Rect,
         show_state: u32,
-    ) -> Result<(), WindowError> {
+    ) -> Result<PlacementOutcome, WindowError> {
         if self.rejected.contains(&current_index) {
             return Err(WindowError::AccessDenied(
                 "window rejected placement".into(),
@@ -483,12 +616,31 @@ impl WindowRestoreIo for FakeRestoreIo {
         }
         self.placements
             .push((current_index, normal_position, show_state));
-        if self.warned.contains(&current_index) {
-            return Err(WindowError::AppliedWithWarning(
-                "focus/Z verification changed after apply".into(),
+        if self.indeterminate.contains(&current_index) {
+            return Ok(PlacementOutcome::Indeterminate(
+                "queued placement timed out before late application".into(),
             ));
         }
-        Ok(())
+        if self.focus_or_z_changed.contains(&current_index) {
+            return Ok(PlacementOutcome::Indeterminate(
+                "placement changed foreground focus or window Z-order".into(),
+            ));
+        }
+        Ok(PlacementOutcome::Verified)
+    }
+
+    fn revalidate_window_identity(
+        &mut self,
+        current_index: usize,
+        _expected: &WindowIdentity,
+    ) -> Result<bool, WindowError> {
+        Ok(!self.post_identity_mismatch.contains(&current_index))
+    }
+}
+
+impl FakeRestoreIo {
+    fn simulate_late_apply(&self) -> bool {
+        !self.placements.is_empty()
     }
 }
 
@@ -508,7 +660,7 @@ fn snapshot(identity: WindowIdentity, monitor: &LiveMonitor, show_state: u32) ->
 }
 
 #[test]
-fn window_restore_preserves_show_state_and_converts_frame_to_workspace_placement() {
+fn window_restore_skips_maximized_mutation_without_nonactivating_command() {
     let target = monitor(
         "A",
         Rect {
@@ -534,25 +686,16 @@ fn window_restore_preserves_show_state_and_converts_frame_to_workspace_placement
         ..Default::default()
     };
     let report = restore_window_snapshots(&mut io, &[saved]);
-    assert_eq!(report.restored_windows, 1);
-    assert!(report.skipped_windows.is_empty());
-    assert_eq!(io.placements.len(), 1);
-    let (_, placement, show_state) = io.placements[0];
-    assert_eq!(show_state, 3);
-    let expected = Rect {
-        x: -1900,
-        y: 0,
-        width: 1216,
-        height: 916,
-    };
-    assert!((placement.x - expected.x).abs() <= 1);
-    assert!((placement.y - expected.y).abs() <= 1);
-    assert!((placement.width - expected.width).abs() <= 1);
-    assert!((placement.height - expected.height).abs() <= 1);
+    assert_eq!(report.restored_windows, 0);
+    assert_eq!(report.skipped_windows.len(), 1);
+    assert!(report.skipped_windows[0]
+        .reason
+        .contains("nonactivating maximized"));
+    assert!(io.placements.is_empty());
 }
 
 #[test]
-fn window_restore_reports_post_apply_safety_failure_as_restored_with_warning() {
+fn window_restore_reports_async_timeout_as_indeterminate_even_if_it_applies_late() {
     let target = monitor(
         "A",
         Rect {
@@ -575,15 +718,127 @@ fn window_restore_reports_post_apply_safety_failure_as_restored_with_warning() {
     let mut io = FakeRestoreIo {
         windows: vec![current],
         monitors: vec![target],
-        warned: vec![0],
+        indeterminate: vec![0],
         ..Default::default()
     };
 
     let report = restore_window_snapshots(&mut io, &[saved]);
 
-    assert_eq!(report.restored_windows, 1);
+    assert_eq!(report.restored_windows, 0);
     assert!(report.skipped_windows.is_empty());
-    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.indeterminate_windows.len(), 1);
+    assert!(report.indeterminate_windows[0].reason.contains("timed out"));
+    assert!(io.simulate_late_apply());
+}
+
+#[test]
+fn window_restore_does_not_count_focus_or_z_order_change_as_success() {
+    let target = monitor(
+        "A",
+        Rect {
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+        Rect {
+            x: -2560,
+            y: 40,
+            width: 2560,
+            height: 1400,
+        },
+        144,
+    );
+    let current = live_window(identity(10, 1, 100, "doc"), 1);
+    let mut saved = snapshot(current.identity.clone(), &target, 1);
+    saved.geometry.x += 20;
+    let mut io = FakeRestoreIo {
+        windows: vec![current],
+        monitors: vec![target],
+        focus_or_z_changed: vec![0],
+        ..Default::default()
+    };
+
+    let report = restore_window_snapshots(&mut io, &[saved]);
+
+    assert_eq!(report.restored_windows, 0);
+    assert!(report.skipped_windows.is_empty());
+    assert_eq!(report.indeterminate_windows.len(), 1);
+    assert!(report.indeterminate_windows[0].reason.contains("focus"));
+}
+
+#[test]
+fn window_restore_skips_unresponsive_window_before_posting_placement() {
+    let target = monitor(
+        "A",
+        Rect {
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+        Rect {
+            x: -2560,
+            y: 40,
+            width: 2560,
+            height: 1400,
+        },
+        144,
+    );
+    let current = live_window(identity(10, 1, 100, "doc"), 1);
+    let mut saved = snapshot(current.identity.clone(), &target, 1);
+    saved.geometry.x += 20;
+    let mut io = FakeRestoreIo {
+        windows: vec![current],
+        monitors: vec![target],
+        unresponsive: vec![0],
+        ..Default::default()
+    };
+
+    let report = restore_window_snapshots(&mut io, &[saved]);
+
+    assert_eq!(report.restored_windows, 0);
+    assert_eq!(report.skipped_windows.len(), 1);
+    assert!(report.skipped_windows[0].reason.contains("unresponsive"));
+    assert!(io.placements.is_empty());
+}
+
+#[test]
+fn window_restore_marks_post_success_identity_change_indeterminate() {
+    let target = monitor(
+        "A",
+        Rect {
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+        Rect {
+            x: -2560,
+            y: 40,
+            width: 2560,
+            height: 1400,
+        },
+        144,
+    );
+    let current = live_window(identity(10, 1, 100, "doc"), 1);
+    let mut saved = snapshot(current.identity.clone(), &target, 1);
+    saved.geometry.x += 20;
+    let mut io = FakeRestoreIo {
+        windows: vec![current],
+        monitors: vec![target],
+        post_identity_mismatch: vec![0],
+        ..Default::default()
+    };
+
+    let report = restore_window_snapshots(&mut io, &[saved]);
+
+    assert_eq!(report.restored_windows, 0);
+    assert!(report.skipped_windows.is_empty());
+    assert_eq!(report.indeterminate_windows.len(), 1);
+    assert!(report.indeterminate_windows[0]
+        .reason
+        .contains("identity changed"));
 }
 
 #[test]
@@ -803,13 +1058,24 @@ fn window_restore_does_not_map_distinct_saved_monitors_to_one_current_monitor() 
 #[ignore = "requires an interactive Windows desktop; capture is read-only"]
 fn live_windows_window_capture_returns_only_identified_windows() {
     use polterdesk::layout::windows::{WindowBackend, WindowsWindowBackend};
+    use windows::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, GetShellWindow};
     let mut backend = WindowsWindowBackend::new();
     let windows = backend.capture().unwrap();
+    let shell = unsafe { GetShellWindow() }.0 as usize as u64;
+    let desktop = unsafe { GetDesktopWindow() }.0 as usize as u64;
     assert!(windows
         .iter()
         .all(|window| !window.identity.executable_path.is_empty()
             && !window.identity.class_name.is_empty()
-            && window.geometry.dpi != 0));
+            && window.geometry.dpi != 0
+            && !is_shell_or_system_window(ShellWindowFacts {
+                hwnd_hint: window.identity.hwnd_hint,
+                shell_hwnd_hint: shell,
+                desktop_hwnd_hint: desktop,
+                process_id: window.identity.process_id,
+                executable_path: &window.identity.executable_path,
+                class_name: &window.identity.class_name,
+            })));
 }
 
 #[cfg(windows)]
@@ -825,5 +1091,6 @@ fn live_windows_window_restore_is_a_strict_noop() {
         report.restored_windows + report.skipped_windows.len(),
         before.len()
     );
+    assert!(report.indeterminate_windows.is_empty());
     assert_eq!(before, after);
 }

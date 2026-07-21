@@ -5,13 +5,12 @@ use super::{
     MonitorFingerprint, Rect, RestoreReport, SkippedWindow, WindowGeometry, WindowIdentity,
     WindowSnapshot,
 };
-use std::collections::HashSet;
 use std::fmt;
 use std::mem::size_of;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -30,9 +29,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumWindows, GetClassNameW, GetDesktopWindow,
     GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetWindowPlacement,
-    GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW,
+    SetWindowPlacement, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, WINDOWPLACEMENT, WM_NULL, WPF_ASYNCWINDOWPLACEMENT, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const NORMAL_SHOW_STATE: u32 = 1;
@@ -61,6 +61,50 @@ pub fn is_window_eligible(facts: EligibilityFacts) -> bool {
         && !facts.shell_or_system
         && !facts.current_process
         && facts.usable_process_identity
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellWindowFacts<'a> {
+    pub hwnd_hint: u64,
+    pub shell_hwnd_hint: u64,
+    pub desktop_hwnd_hint: u64,
+    pub process_id: u32,
+    pub executable_path: &'a str,
+    pub class_name: &'a str,
+}
+
+pub fn is_shell_or_system_window(facts: ShellWindowFacts<'_>) -> bool {
+    let shell_handle = facts.shell_hwnd_hint != 0 && facts.hwnd_hint == facts.shell_hwnd_hint;
+    let desktop_handle = facts.desktop_hwnd_hint != 0 && facts.hwnd_hint == facts.desktop_hwnd_hint;
+    let system_process = matches!(facts.process_id, 0 | 4);
+    let system_class = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "DV2ControlHost",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+    ]
+    .iter()
+    .any(|system| facts.class_name.eq_ignore_ascii_case(system));
+    let system_executable = facts
+        .executable_path
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| {
+            [
+                "ShellExperienceHost.exe",
+                "StartMenuExperienceHost.exe",
+                "SearchHost.exe",
+                "TextInputHost.exe",
+            ]
+            .iter()
+            .any(|system| name.eq_ignore_ascii_case(system))
+        });
+
+    shell_handle || desktop_handle || system_process || system_class || system_executable
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,7 +157,6 @@ pub fn placement_preserves_focus_and_z(
 pub enum WindowError {
     Platform(String),
     AccessDenied(String),
-    AppliedWithWarning(String),
     InvalidGeometry(String),
 }
 
@@ -122,13 +165,18 @@ impl fmt::Display for WindowError {
         match self {
             Self::Platform(message) => write!(formatter, "{message}"),
             Self::AccessDenied(message) => write!(formatter, "{message}"),
-            Self::AppliedWithWarning(message) => write!(formatter, "{message}"),
             Self::InvalidGeometry(message) => write!(formatter, "{message}"),
         }
     }
 }
 
 impl std::error::Error for WindowError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlacementOutcome {
+    Verified,
+    Indeterminate(String),
+}
 
 /// Assign a stable ordinal within each executable/class group. Titles sort first and HWND only
 /// breaks otherwise identical ties, making the result independent of EnumWindows traversal order.
@@ -185,78 +233,125 @@ pub fn revalidated_window_identity_matches(
 }
 
 pub fn match_windows(saved: &[WindowIdentity], current: &[WindowIdentity]) -> Vec<MatchOutcome> {
-    let mut used = HashSet::new();
-    saved
-        .iter()
-        .map(|saved_identity| {
-            let available = |predicate: &dyn Fn(&WindowIdentity) -> bool| {
-                current
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, candidate)| !used.contains(index) && predicate(candidate))
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>()
-            };
+    let mut outcomes = vec![None; saved.len()];
+    let mut used_current = vec![false; current.len()];
+    resolve_global_tier(
+        saved,
+        current,
+        &mut outcomes,
+        &mut used_current,
+        |saved, candidate| {
+            saved.hwnd_hint != 0
+                && saved.process_id != 0
+                && saved.process_creation_hint != 0
+                && candidate.hwnd_hint == saved.hwnd_hint
+                && candidate.process_id == saved.process_id
+                && candidate.process_creation_hint == saved.process_creation_hint
+        },
+    );
+    resolve_global_tier(
+        saved,
+        current,
+        &mut outcomes,
+        &mut used_current,
+        |saved, candidate| {
+            same_executable_and_class(saved, candidate) && candidate.title == saved.title
+        },
+    );
 
-            if saved_identity.hwnd_hint != 0
-                && saved_identity.process_id != 0
-                && saved_identity.process_creation_hint != 0
-            {
-                let candidates = available(&|candidate| {
-                    candidate.hwnd_hint == saved_identity.hwnd_hint
-                        && candidate.process_id == saved_identity.process_id
-                        && candidate.process_creation_hint == saved_identity.process_creation_hint
+    let mut processed = vec![false; saved.len()];
+    for saved_index in 0..saved.len() {
+        if outcomes[saved_index].is_some() || processed[saved_index] {
+            continue;
+        }
+        let group: Vec<_> = (saved_index..saved.len())
+            .filter(|index| {
+                outcomes[*index].is_none()
+                    && identity_group_key(&saved[*index]) == identity_group_key(&saved[saved_index])
+            })
+            .collect();
+        for index in &group {
+            processed[*index] = true;
+        }
+        let candidates: Vec<_> = current
+            .iter()
+            .enumerate()
+            .filter(|(index, candidate)| {
+                !used_current[*index] && same_executable_and_class(&saved[saved_index], candidate)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        match (group.len(), candidates.len()) {
+            (1, 1) => {
+                outcomes[group[0]] = Some(MatchOutcome::Matched {
+                    current_index: candidates[0],
                 });
-                if candidates.len() == 1 {
-                    used.insert(candidates[0]);
-                    return MatchOutcome::Matched {
-                        current_index: candidates[0],
-                    };
-                } else if candidates.len() > 1 {
-                    return MatchOutcome::Ambiguous;
+                used_current[candidates[0]] = true;
+            }
+            (_, 0) => {
+                for index in group {
+                    outcomes[index] = Some(MatchOutcome::Missing);
                 }
             }
-
-            let exact_title = available(&|candidate| {
-                same_executable_and_class(saved_identity, candidate)
-                    && candidate.title == saved_identity.title
-            });
-            if exact_title.len() == 1 {
-                used.insert(exact_title[0]);
-                return MatchOutcome::Matched {
-                    current_index: exact_title[0],
-                };
-            } else if exact_title.len() > 1 {
-                return MatchOutcome::Ambiguous;
-            }
-
-            let group =
-                available(&|candidate| same_executable_and_class(saved_identity, candidate));
-            for (offset, first) in group.iter().enumerate() {
-                if group[offset + 1..]
-                    .iter()
-                    .any(|second| current[*first].title == current[*second].title)
-                {
-                    return MatchOutcome::Ambiguous;
+            _ => {
+                for index in group {
+                    outcomes[index] = Some(MatchOutcome::Ambiguous);
                 }
             }
+        }
+    }
 
-            let ordinal = available(&|candidate| {
-                same_executable_and_class(saved_identity, candidate)
-                    && candidate.ordinal == saved_identity.ordinal
-            });
-            if ordinal.len() == 1 {
-                used.insert(ordinal[0]);
-                MatchOutcome::Matched {
-                    current_index: ordinal[0],
-                }
-            } else if exact_title.len() > 1 || ordinal.len() > 1 {
-                MatchOutcome::Ambiguous
-            } else {
-                MatchOutcome::Missing
-            }
-        })
+    outcomes
+        .into_iter()
+        .map(|outcome| outcome.unwrap_or(MatchOutcome::Missing))
         .collect()
+}
+
+fn resolve_global_tier<F>(
+    saved: &[WindowIdentity],
+    current: &[WindowIdentity],
+    outcomes: &mut [Option<MatchOutcome>],
+    used_current: &mut [bool],
+    predicate: F,
+) where
+    F: Fn(&WindowIdentity, &WindowIdentity) -> bool,
+{
+    let candidates: Vec<Vec<usize>> = saved
+        .iter()
+        .enumerate()
+        .map(|(saved_index, saved_identity)| {
+            if outcomes[saved_index].is_some() {
+                return Vec::new();
+            }
+            current
+                .iter()
+                .enumerate()
+                .filter(|(current_index, current_identity)| {
+                    !used_current[*current_index] && predicate(saved_identity, current_identity)
+                })
+                .map(|(current_index, _)| current_index)
+                .collect()
+        })
+        .collect();
+    let mut claims = vec![0usize; current.len()];
+    for edges in &candidates {
+        for current_index in edges {
+            claims[*current_index] += 1;
+        }
+    }
+    for (saved_index, edges) in candidates.into_iter().enumerate() {
+        if outcomes[saved_index].is_some() || edges.is_empty() {
+            continue;
+        }
+        if edges.len() == 1 && claims[edges[0]] == 1 {
+            outcomes[saved_index] = Some(MatchOutcome::Matched {
+                current_index: edges[0],
+            });
+            used_current[edges[0]] = true;
+        } else {
+            outcomes[saved_index] = Some(MatchOutcome::Ambiguous);
+        }
+    }
 }
 
 pub fn workspace_to_screen(rect: Rect, monitor: &LiveMonitor) -> Result<Rect, WindowError> {
@@ -379,9 +474,8 @@ fn normalize_show_state(show_state: u32) -> u32 {
     }
 }
 
-/// Choose a SetWindowPlacement show command. Normal and minimized transitions use the documented
-/// no-activate variants. Windows has no distinct no-activate maximized command, so maximization
-/// uses the required `SW_SHOWMAXIMIZED` state through SetWindowPlacement.
+/// Choose a documented nonactivating SetWindowPlacement show command. Windows has no distinct
+/// no-activate maximized command, so any non-noop maximized mutation fails closed.
 pub fn placement_show_command(
     saved_show_state: u32,
     current_show_state: u32,
@@ -389,7 +483,9 @@ pub fn placement_show_command(
     let saved = normalize_show_state(saved_show_state);
     let current = normalize_show_state(current_show_state);
     if saved == MAXIMIZED_SHOW_STATE {
-        return Ok(MAXIMIZED_SHOW_STATE);
+        return Err(WindowError::AccessDenied(
+            "no documented nonactivating maximized placement command is available".into(),
+        ));
     }
     if saved == current {
         return Ok(SHOW_CURRENT_NO_ACTIVATE);
@@ -397,7 +493,7 @@ pub fn placement_show_command(
     match saved {
         NORMAL_SHOW_STATE => Ok(SHOW_NO_ACTIVATE),
         MINIMIZED_SHOW_STATE => Ok(SHOW_MINIMIZED_NO_ACTIVATE),
-        MAXIMIZED_SHOW_STATE => unreachable!("maximized state returned above"),
+        MAXIMIZED_SHOW_STATE => unreachable!("maximized state rejected above"),
         _ => unreachable!("show states are normalized above"),
     }
 }
@@ -452,12 +548,18 @@ pub fn capture_window_snapshots(
 pub trait WindowRestoreIo {
     fn current_windows(&mut self) -> Result<Vec<LiveWindow>, WindowError>;
     fn current_monitors(&mut self) -> Result<Vec<LiveMonitor>, WindowError>;
+    fn window_responsive(&mut self, current_index: usize) -> Result<bool, WindowError>;
     fn set_window_placement(
         &mut self,
         current_index: usize,
         normal_position: Rect,
         show_command: u32,
-    ) -> Result<(), WindowError>;
+    ) -> Result<PlacementOutcome, WindowError>;
+    fn revalidate_window_identity(
+        &mut self,
+        current_index: usize,
+        expected: &WindowIdentity,
+    ) -> Result<bool, WindowError>;
 }
 
 pub fn restore_window_snapshots<B: WindowRestoreIo>(
@@ -565,11 +667,45 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
                 continue;
             }
         };
+        match backend.window_responsive(current_index) {
+            Ok(true) => {}
+            Ok(false) => {
+                skip(
+                    &mut report,
+                    saved_window,
+                    "matching window is unresponsive; placement was not posted",
+                );
+                continue;
+            }
+            Err(error) => {
+                skip(
+                    &mut report,
+                    saved_window,
+                    format!("window responsiveness check failed: {error}"),
+                );
+                continue;
+            }
+        }
         match backend.set_window_placement(current_index, normal_position, show_command) {
-            Ok(()) => report.restored_windows += 1,
-            Err(WindowError::AppliedWithWarning(warning)) => {
-                report.restored_windows += 1;
-                report.warnings.push(warning);
+            Ok(PlacementOutcome::Verified) => {
+                match backend
+                    .revalidate_window_identity(current_index, &current[current_index].identity)
+                {
+                    Ok(true) => report.restored_windows += 1,
+                    Ok(false) => indeterminate(
+                        &mut report,
+                        saved_window,
+                        "window identity changed after verified placement",
+                    ),
+                    Err(error) => indeterminate(
+                        &mut report,
+                        saved_window,
+                        format!("post-placement identity revalidation failed: {error}"),
+                    ),
+                }
+            }
+            Ok(PlacementOutcome::Indeterminate(reason)) => {
+                indeterminate(&mut report, saved_window, reason);
             }
             Err(error) => {
                 skip(
@@ -599,6 +735,13 @@ fn skip_all(report: &mut RestoreReport, saved: &[WindowSnapshot], reason: String
 
 fn skip(report: &mut RestoreReport, saved: &WindowSnapshot, reason: impl Into<String>) {
     report.skipped_windows.push(SkippedWindow {
+        identity: saved.identity.clone(),
+        reason: reason.into(),
+    });
+}
+
+fn indeterminate(report: &mut RestoreReport, saved: &WindowSnapshot, reason: impl Into<String>) {
+    report.indeterminate_windows.push(SkippedWindow {
         identity: saved.identity.clone(),
         reason: reason.into(),
     });
@@ -790,12 +933,32 @@ impl WindowRestoreIo for WindowsWindowIo {
         enumerate_live_monitors()
     }
 
+    fn window_responsive(&mut self, current_index: usize) -> Result<bool, WindowError> {
+        let live = self.current.get(current_index).ok_or_else(|| {
+            WindowError::Platform("matched window disappeared before responsiveness check".into())
+        })?;
+        let mut message_result = 0usize;
+        // SAFETY: WM_NULL has no payload. ABORTIFHUNG bounds the cross-thread call to 100 ms.
+        let result = unsafe {
+            SendMessageTimeoutW(
+                hwnd_from_hint(live.identity.hwnd_hint),
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                100,
+                Some(&mut message_result),
+            )
+        };
+        Ok(result.0 != 0)
+    }
+
     fn set_window_placement(
         &mut self,
         current_index: usize,
         normal_position: Rect,
         show_command: u32,
-    ) -> Result<(), WindowError> {
+    ) -> Result<PlacementOutcome, WindowError> {
         valid_rect(normal_position)?;
         let live = self.current.get(current_index).ok_or_else(|| {
             WindowError::Platform("matched window disappeared before placement".into())
@@ -837,35 +1000,48 @@ impl WindowRestoreIo for WindowsWindowIo {
         } else {
             normalize_show_state(show_command)
         };
-        verify_queued_placement(hwnd, normal_position, expected_state)?;
+        if !verify_queued_placement(hwnd, normal_position, expected_state) {
+            return Ok(PlacementOutcome::Indeterminate(
+                "queued placement remained pending after the 500 ms verification deadline".into(),
+            ));
+        }
         let safety_after = placement_safety_snapshot(hwnd);
         if !placement_preserves_focus_and_z(safety_before, safety_after) {
-            return Err(WindowError::AppliedWithWarning(
+            return Ok(PlacementOutcome::Indeterminate(
                 "placement changed foreground focus or window Z-order".into(),
             ));
         }
-        Ok(())
+        Ok(PlacementOutcome::Verified)
+    }
+
+    fn revalidate_window_identity(
+        &mut self,
+        current_index: usize,
+        expected: &WindowIdentity,
+    ) -> Result<bool, WindowError> {
+        let live = self.current.get(current_index).ok_or_else(|| {
+            WindowError::Platform("matched window disappeared before final revalidation".into())
+        })?;
+        let actual = enumerate_live_windows()?
+            .into_iter()
+            .find(|window| window.identity.hwnd_hint == live.identity.hwnd_hint);
+        Ok(actual
+            .is_some_and(|window| revalidated_window_identity_matches(expected, &window.identity)))
     }
 }
 
-fn verify_queued_placement(
-    hwnd: HWND,
-    expected_position: Rect,
-    expected_state: u32,
-) -> Result<(), WindowError> {
+fn verify_queued_placement(hwnd: HWND, expected_position: Rect, expected_state: u32) -> bool {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         if let Some(placement) = window_placement(hwnd) {
             if win32_rect(placement.rcNormalPosition) == Some(expected_position)
                 && normalize_show_state(placement.showCmd) == expected_state
             {
-                return Ok(());
+                return true;
             }
         }
         if Instant::now() >= deadline {
-            return Err(WindowError::AccessDenied(
-                "queued placement was not verified within 500 ms".into(),
-            ));
+            return false;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -932,12 +1108,23 @@ fn inspect_window(
         unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW.0 != 0;
     let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok();
     let class_name = window_class(hwnd)?;
-    let shell_or_system = hwnd == shell || hwnd == desktop || is_system_class(&class_name);
     let mut process_id = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
     let current_process_window = process_id == current_process;
     let process = process_identity(process_id);
     let usable_process_identity = process.is_some();
+    let executable_path = process
+        .as_ref()
+        .map(|(path, _)| path.as_str())
+        .unwrap_or_default();
+    let shell_or_system = is_shell_or_system_window(ShellWindowFacts {
+        hwnd_hint: hwnd_to_hint(hwnd),
+        shell_hwnd_hint: hwnd_to_hint(shell),
+        desktop_hwnd_hint: hwnd_to_hint(desktop),
+        process_id,
+        executable_path,
+        class_name: &class_name,
+    });
     let facts = EligibilityFacts {
         visible,
         cloaked,
@@ -1013,19 +1200,6 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
     .map(|_| cloaked != 0)
     .unwrap_or(true)
-}
-
-fn is_system_class(class_name: &str) -> bool {
-    [
-        "Progman",
-        "WorkerW",
-        "Shell_TrayWnd",
-        "Shell_SecondaryTrayWnd",
-        "DV2ControlHost",
-        "Windows.UI.Core.CoreWindow",
-    ]
-    .iter()
-    .any(|system| class_name.eq_ignore_ascii_case(system))
 }
 
 fn process_identity(process_id: u32) -> Option<(String, u64)> {
