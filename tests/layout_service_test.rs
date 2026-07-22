@@ -545,8 +545,10 @@ fn layout_service_auto_restore_uses_fake_clock_debounce_stability_and_self_suppr
             .extend((0..5).map(|_| Ok(vec![monitor("A")])));
         state.restores.push_back(successful_display_restore());
     }
-    let mut store = LayoutProfileStore::default();
-    store.armed_profile_id = Some("armed".into());
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("armed".into()),
+        ..Default::default()
+    };
     store
         .profiles
         .push(profile("armed", ProfileScope::DisplaysOnly, saved));
@@ -737,8 +739,10 @@ fn layout_service_noop_arm_does_not_bypass_once_per_topology_attempt() {
             successful_display_restore(),
         ]);
     }
-    let mut store = LayoutProfileStore::default();
-    store.armed_profile_id = Some("armed".into());
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("armed".into()),
+        ..Default::default()
+    };
     store
         .profiles
         .push(profile("armed", ProfileScope::DisplaysOnly, saved));

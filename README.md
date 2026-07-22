@@ -36,6 +36,7 @@ Inspired by [Stardock Fences'](https://www.stardock.com/products/fences/) double
 - **Global hotkey** (default `Ctrl+Alt+H`) works from any application
 - **Taskbar auto-hide** toggles alongside icons (configurable)
 - **Click blocking** prevents accidentally opening files when icons are hidden
+- **Named layout profiles** restore display arrangements and already-open windows
 - **Tray icon** with right-click menu for quick access
 
 ## Requirements
@@ -57,6 +58,61 @@ Right-click the tray icon and select **Open** (or single-click) to access settin
 - **Hotkey** - click the field and press a new key combination to change it
 - **Start with Windows** - launch automatically on login
 - **Also hide taskbar** - toggle the taskbar alongside icons
+
+### Layout profiles
+
+Open **Settings > Layouts** to save a named snapshot with one of three scopes:
+
+- **Displays** - the connected monitors' resolutions, orientations, refresh rates, primary display,
+  and relative positions
+- **Windows** - the positions and minimized/restored state of eligible windows that are open when
+  the profile is captured
+- **Displays + windows** - the display topology first, followed by eligible windows after the
+  topology settles
+
+Profiles are manual by default: select **Restore** when you want to apply one. A profile containing
+displays can also be **armed** for automatic restore. Only one profile can be armed at a time. After
+Windows reports a display change, Polterdesk waits for stable topology readings before attempting
+the armed profile. Window-only profiles cannot be armed.
+
+Display restore is deliberately fail-closed. The connected physical monitor set must match the
+saved set exactly; a missing monitor, an extra monitor, or ambiguous identity disables restore and
+automatic restore does not change anything. Disconnecting a saved monitor leaves an armed profile
+waiting. Reconnecting the exact set allows a new automatic attempt after the topology stabilizes.
+Restoring a layout that already matches is a no-op.
+
+Monitor matching uses EDID identity rather than GPU source or connector IDs, so moving the same
+physical monitors between ports or docks is supported when their EDID data remains available.
+Displays with missing or indistinguishable identity are treated as ambiguous instead of guessed.
+Only connected, non-overlapping **extended desktop** layouts are supported; cloned/mirrored displays
+are not captured as restorable profiles.
+
+Window restore is open-window-only. Polterdesk never launches applications or reopens windows that
+have been closed. It excludes hidden, cloaked, tool, owned, shell/system, and unidentified-process
+windows. It does not intentionally activate windows or change their Z-order. A non-noop maximized
+placement is skipped when Windows offers no documented focus-safe command, and a focus or Z-order
+change during placement is not reported as a verified success. Elevated applications normally
+cannot be moved by a non-elevated Polterdesk process and are reported as skipped. Snap-group state
+and virtual-desktop membership are not captured or restored; a restored rectangle may therefore
+lose its Windows snap relationship, and windows on other virtual desktops may be excluded as
+cloaked.
+
+Every attempt produces a structured restore report. Display topology can be already matching,
+applied, rolled back, skipped, or failed; window entries are counted as restored, skipped with a
+reason, or indeterminate. An indeterminate result means an asynchronous Windows placement may have
+been posted but could not be verified safely, so inspect that window manually. Skips and warnings
+are nonfatal and do not imply that every requested item was restored.
+
+Window geometry is stored in DPI-independent units so mixed-DPI monitor layouts work without the
+experimental setting. **Use experimental DPI restoration** additionally attempts to restore each
+display's Windows scaling level. It is off by default because it relies on undocumented Windows CCD
+behavior, may stop working after a Windows update, and can be skipped or reported as a warning when
+the required API behavior is unavailable. Review the restore report after every experimental DPI
+attempt.
+
+The ignored, operator-driven scenarios in `tests/manual_layout_integration.rs` cover the live
+Windows safety checklist. The test harness only prints steps and records an explicit acknowledgement;
+it never changes a display or window itself.
 
 ### Planned
 - macOS support
@@ -80,8 +136,17 @@ The binary is at `target\release\polterdesk.exe`.
 ### Run Tests
 
 ```powershell
-cargo test --lib          # unit tests
-cargo test                # all tests (requires Windows desktop)
+cargo test --test unit                         # pure automated tests used by CI
+cargo test --test manual_layout_integration -- --list  # list ignored manual scenarios
+```
+
+Run a manual scenario by its exact test name without setting the acknowledgement variable first;
+the failed run prints its checklist. After completing and verifying those steps, rerun it with the
+case ID shown in the failure message. For example:
+
+```powershell
+$env:POLTERDESK_MANUAL_LAYOUT_CASE = "same_layout_noop"
+cargo test --test manual_layout_integration manual_same_layout_noop -- --ignored --nocapture --test-threads=1
 ```
 
 ## License

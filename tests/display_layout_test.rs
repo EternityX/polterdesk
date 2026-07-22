@@ -225,11 +225,15 @@ fn display_mode_index_fallback_requires_virtual_aware_query_and_exact_sentinel_s
 
 #[test]
 fn display_mixed_raw_paths_read_and_write_their_own_union_layouts() {
-    let mut ordinary = DISPLAYCONFIG_PATH_INFO::default();
-    ordinary.flags = 0;
+    let mut ordinary = DISPLAYCONFIG_PATH_INFO {
+        flags: 0,
+        ..Default::default()
+    };
     ordinary.sourceInfo.Anonymous.modeInfoIdx = 7;
-    let mut virtual_path = DISPLAYCONFIG_PATH_INFO::default();
-    virtual_path.flags = DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+    let mut virtual_path = DISPLAYCONFIG_PATH_INFO {
+        flags: DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
+        ..Default::default()
+    };
     virtual_path.sourceInfo.Anonymous.modeInfoIdx = 0x0003_ffff;
 
     assert_eq!(

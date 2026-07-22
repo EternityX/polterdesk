@@ -50,11 +50,11 @@ fn layout_monitor_matching_rejects_missing_extra_and_ambiguous_sets() {
     let b = monitor("ACM", 2, "two", 2, "hash-b", "B");
 
     assert!(matches!(
-        match_monitors(&[a.clone(), b.clone()], &[a.clone()]),
+        match_monitors(&[a.clone(), b.clone()], std::slice::from_ref(&a)),
         Err(MonitorMatchError::Missing { .. })
     ));
     assert!(matches!(
-        match_monitors(&[a.clone()], &[a.clone(), b.clone()]),
+        match_monitors(std::slice::from_ref(&a), &[a.clone(), b.clone()]),
         Err(MonitorMatchError::Extra { .. })
     ));
     assert!(matches!(
