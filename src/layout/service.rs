@@ -12,7 +12,9 @@ use super::{
 };
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +49,36 @@ pub enum LayoutCommand {
     },
     RefreshProfiles,
     Shutdown,
+}
+
+/// Cloneable command-only access to the layout worker.
+///
+/// Topology notifications advance shared sender-side state before they are queued so an
+/// automatic restore can invalidate backend observations even while the worker is blocked.
+#[derive(Debug, Clone)]
+pub struct LayoutCommandSender {
+    commands: Sender<LayoutCommand>,
+    topology_generation: Arc<AtomicU64>,
+}
+
+impl LayoutCommandSender {
+    pub fn new(commands: Sender<LayoutCommand>) -> Self {
+        Self {
+            commands,
+            topology_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn send(&self, command: LayoutCommand) -> Result<(), mpsc::SendError<LayoutCommand>> {
+        if matches!(&command, LayoutCommand::TopologyChanged) {
+            self.topology_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.commands.send(command)
+    }
+
+    pub fn topology_generation(&self) -> u64 {
+        self.topology_generation.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +222,26 @@ impl Clock for SystemClock {
 pub enum WorkerControl {
     Continue,
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutomaticCheckpoint {
+    Proceed,
+    Cancel,
+    Shutdown,
+}
+
+enum Interruptible<T> {
+    Complete(T),
+    Cancelled(T),
+    Shutdown(T),
+}
+
+struct AutomaticCommandContext<'a> {
+    commands: &'a Receiver<LayoutCommand>,
+    topology_generation: &'a AtomicU64,
+    attempt_generation: u64,
+    handled_topology_generation: &'a mut u64,
 }
 
 pub struct LayoutWorker<D, W, C, E>
@@ -355,14 +407,97 @@ where
         control
     }
 
+    fn handle_received_command(
+        &mut self,
+        command: LayoutCommand,
+        handled_topology_generation: &mut u64,
+    ) -> WorkerControl {
+        let is_topology_change = matches!(&command, LayoutCommand::TopologyChanged);
+        let control = self.handle_command(command);
+        if is_topology_change {
+            *handled_topology_generation = handled_topology_generation.wrapping_add(1);
+        }
+        control
+    }
+
+    fn drain_queued_commands(
+        &mut self,
+        commands: &Receiver<LayoutCommand>,
+        handled_topology_generation: &mut u64,
+    ) -> (bool, WorkerControl) {
+        let mut processed = false;
+        loop {
+            match commands.try_recv() {
+                Ok(command) => {
+                    processed = true;
+                    if self.handle_received_command(command, handled_topology_generation)
+                        == WorkerControl::Shutdown
+                    {
+                        return (processed, WorkerControl::Shutdown);
+                    }
+                }
+                Err(TryRecvError::Empty) => return (processed, WorkerControl::Continue),
+                Err(TryRecvError::Disconnected) => {
+                    return (processed, WorkerControl::Shutdown);
+                }
+            }
+        }
+    }
+
+    fn automatic_checkpoint(
+        &mut self,
+        context: Option<&mut AutomaticCommandContext<'_>>,
+    ) -> AutomaticCheckpoint {
+        let Some(context) = context else {
+            return AutomaticCheckpoint::Proceed;
+        };
+        let generation_changed_before =
+            context.topology_generation.load(Ordering::SeqCst) != context.attempt_generation;
+        let (processed, control) =
+            self.drain_queued_commands(context.commands, context.handled_topology_generation);
+        if control == WorkerControl::Shutdown {
+            return AutomaticCheckpoint::Shutdown;
+        }
+        let generation_changed_after =
+            context.topology_generation.load(Ordering::SeqCst) != context.attempt_generation;
+        if processed || generation_changed_before || generation_changed_after {
+            AutomaticCheckpoint::Cancel
+        } else {
+            AutomaticCheckpoint::Proceed
+        }
+    }
+
     pub fn poll_automatic(&mut self) {
+        let _ = self.poll_automatic_inner(None);
+    }
+
+    fn poll_automatic_with_commands(
+        &mut self,
+        commands: &Receiver<LayoutCommand>,
+        topology_generation: &AtomicU64,
+        attempt_generation: u64,
+        handled_topology_generation: &mut u64,
+    ) -> WorkerControl {
+        let mut context = AutomaticCommandContext {
+            commands,
+            topology_generation,
+            attempt_generation,
+            handled_topology_generation,
+        };
+        self.poll_automatic_inner(Some(&mut context))
+    }
+
+    fn poll_automatic_inner(
+        &mut self,
+        mut command_context: Option<&mut AutomaticCommandContext<'_>>,
+    ) -> WorkerControl {
         let now = self.clock.monotonic();
         if self
             .coordinator
             .next_deadline()
             .is_none_or(|deadline| now < deadline)
         {
-            return;
+            return WorkerControl::Continue;
         }
 
         if !self
@@ -373,7 +508,7 @@ where
         {
             self.coordinator.cancel_pending();
             self.emit_profiles_with_current(None);
-            return;
+            return WorkerControl::Continue;
         };
         let armed_profile_id = self.store.armed_profile_id.clone();
         let operation =
@@ -385,7 +520,18 @@ where
                         automatic: true,
                     }
                 });
-        let capture = match self.display.capture(false) {
+        match self.automatic_checkpoint(command_context.as_deref_mut()) {
+            AutomaticCheckpoint::Proceed => {}
+            AutomaticCheckpoint::Cancel => return WorkerControl::Continue,
+            AutomaticCheckpoint::Shutdown => return WorkerControl::Shutdown,
+        }
+        let capture = self.display.capture(false);
+        match self.automatic_checkpoint(command_context.as_deref_mut()) {
+            AutomaticCheckpoint::Proceed => {}
+            AutomaticCheckpoint::Cancel => return WorkerControl::Continue,
+            AutomaticCheckpoint::Shutdown => return WorkerControl::Shutdown,
+        }
+        let capture = match capture {
             Ok(capture) => capture,
             Err(error) => {
                 self.coordinator.cancel_pending();
@@ -402,10 +548,16 @@ where
                         "automatic topology read failed: {reason}"
                     ))),
                 });
-                return;
+                return WorkerControl::Continue;
             }
         };
-        let connected_monitors = match self.display.current_monitors() {
+        let connected_monitors = self.display.current_monitors();
+        match self.automatic_checkpoint(command_context.as_deref_mut()) {
+            AutomaticCheckpoint::Proceed => {}
+            AutomaticCheckpoint::Cancel => return WorkerControl::Continue,
+            AutomaticCheckpoint::Shutdown => return WorkerControl::Shutdown,
+        }
+        let connected_monitors = match connected_monitors {
             Ok(monitors) => monitors,
             Err(error) => {
                 self.coordinator.cancel_pending();
@@ -422,7 +574,7 @@ where
                         "automatic connected-monitor read failed: {reason}"
                     ))),
                 });
-                return;
+                return WorkerControl::Continue;
             }
         };
         let observed_at = self.clock.monotonic();
@@ -430,18 +582,20 @@ where
             self.coordinator
                 .record_read(observed_at, capture.snapshot, connected_monitors)
         else {
-            return;
+            return WorkerControl::Continue;
         };
 
         let Some(profile_id) = armed_profile_id else {
             let current_monitors = Ok(observed.connected_monitors);
             self.emit_profiles_with_current(Some(&current_monitors));
-            return;
+            return WorkerControl::Continue;
         };
 
         self.emit(LayoutEvent::OperationStarted {
             operation: operation.clone(),
         });
+        let mut observation_invalidated = false;
+        let mut control = WorkerControl::Continue;
         let result = match self
             .store
             .profiles
@@ -461,11 +615,25 @@ where
                         "armed display profile has no display snapshot",
                     )),
                     Some(saved) => match self.coordinator.evaluate(observed_at, &observed, saved) {
-                        AutoRestoreDecision::Restore => self.restore_profile_command(
-                            &profile.id,
-                            self.automatic_experimental_dpi,
-                            self.automatic_restore_maximized_windows,
-                        ),
+                        AutoRestoreDecision::Restore => {
+                            match self.restore_profile_command_interruptible(
+                                &profile.id,
+                                self.automatic_experimental_dpi,
+                                self.automatic_restore_maximized_windows,
+                                command_context,
+                            ) {
+                                Interruptible::Complete(result) => result,
+                                Interruptible::Cancelled(result) => {
+                                    observation_invalidated = true;
+                                    result
+                                }
+                                Interruptible::Shutdown(result) => {
+                                    observation_invalidated = true;
+                                    control = WorkerControl::Shutdown;
+                                    result
+                                }
+                            }
+                        }
                         AutoRestoreDecision::WaitingForMonitors { missing } => {
                             Ok(LayoutOperationSuccess::WaitingForMonitors { missing })
                         }
@@ -503,8 +671,11 @@ where
             }
         };
         self.emit(LayoutEvent::OperationFinished { operation, result });
-        let current_monitors = Ok(observed.connected_monitors);
-        self.emit_profiles_with_current(Some(&current_monitors));
+        if !observation_invalidated {
+            let current_monitors = Ok(observed.connected_monitors);
+            self.emit_profiles_with_current(Some(&current_monitors));
+        }
+        control
     }
 
     fn create_profile(
@@ -666,6 +837,26 @@ where
         experimental_dpi: bool,
         restore_maximized_windows: bool,
     ) -> LayoutOperationResult {
+        match self.restore_profile_command_interruptible(
+            profile_id,
+            experimental_dpi,
+            restore_maximized_windows,
+            None,
+        ) {
+            Interruptible::Complete(result) => result,
+            Interruptible::Cancelled(_) | Interruptible::Shutdown(_) => {
+                unreachable!("manual restores do not use automatic cancellation checkpoints")
+            }
+        }
+    }
+
+    fn restore_profile_command_interruptible(
+        &mut self,
+        profile_id: &str,
+        experimental_dpi: bool,
+        restore_maximized_windows: bool,
+        command_context: Option<&mut AutomaticCommandContext<'_>>,
+    ) -> Interruptible<LayoutOperationResult> {
         let Some(profile) = self
             .store
             .profiles
@@ -673,46 +864,90 @@ where
             .find(|profile| profile.id == profile_id)
             .cloned()
         else {
-            return Err(LayoutOperationFailure::new(format!(
+            return Interruptible::Complete(Err(LayoutOperationFailure::new(format!(
                 "profile {profile_id} was not found"
-            )));
+            ))));
         };
-        Ok(LayoutOperationSuccess::RestoreCompleted {
-            report: self.restore_profile(&profile, experimental_dpi, restore_maximized_windows),
-        })
+        match self.restore_profile_interruptible(
+            &profile,
+            experimental_dpi,
+            restore_maximized_windows,
+            command_context,
+        ) {
+            Interruptible::Complete(report) => {
+                Interruptible::Complete(Ok(LayoutOperationSuccess::RestoreCompleted { report }))
+            }
+            Interruptible::Cancelled(report) => {
+                Interruptible::Cancelled(interrupted_restore_result(
+                    report,
+                    "automatic restore cancelled because a newer command was processed",
+                ))
+            }
+            Interruptible::Shutdown(report) => Interruptible::Shutdown(interrupted_restore_result(
+                report,
+                "automatic restore cancelled by shutdown",
+            )),
+        }
     }
 
-    fn restore_profile(
+    fn restore_profile_interruptible(
         &mut self,
         profile: &LayoutProfile,
         experimental_dpi: bool,
         restore_maximized_windows: bool,
-    ) -> RestoreReport {
+        mut command_context: Option<&mut AutomaticCommandContext<'_>>,
+    ) -> Interruptible<RestoreReport> {
         let mut report = RestoreReport::default();
         if profile.scope.includes_displays() {
             let Some(saved) = profile.display_snapshot.as_ref() else {
                 report.topology =
                     TopologyOutcome::Failed("display profile has no display snapshot".into());
-                return report;
+                return Interruptible::Complete(report);
             };
-            if let Err(outcome) = self.require_exact_monitor_set(saved) {
+            let exact_monitor_set = self.require_exact_monitor_set(saved);
+            let checkpoint = self.automatic_checkpoint(command_context.as_deref_mut());
+            if checkpoint != AutomaticCheckpoint::Proceed {
+                return self.interrupt_restore(report, saved, checkpoint);
+            }
+            if let Err(outcome) = exact_monitor_set {
                 report.topology = outcome;
-                return report;
+                return Interruptible::Complete(report);
             }
 
+            let checkpoint = self.automatic_checkpoint(command_context.as_deref_mut());
+            if checkpoint != AutomaticCheckpoint::Proceed {
+                return self.interrupt_restore(report, saved, checkpoint);
+            }
             report = self.display.restore(saved, experimental_dpi);
+            let checkpoint = self.automatic_checkpoint(command_context.as_deref_mut());
+            if checkpoint != AutomaticCheckpoint::Proceed {
+                return self.interrupt_restore(report, saved, checkpoint);
+            }
             if !matches!(
                 report.topology,
                 TopologyOutcome::Applied | TopologyOutcome::AlreadyMatching
             ) {
-                return report;
+                return Interruptible::Complete(report);
             }
 
-            if let Err(error) = self.verify_settled(saved, &mut report.warnings) {
-                report
-                    .warnings
-                    .push(format!("window restore skipped: {error}"));
-                return report;
+            match self.verify_settled_interruptible(
+                saved,
+                &mut report.warnings,
+                command_context.as_deref_mut(),
+            ) {
+                Ok(Interruptible::Complete(())) => {}
+                Err(error) => {
+                    report
+                        .warnings
+                        .push(format!("window restore skipped: {error}"));
+                    return Interruptible::Complete(report);
+                }
+                Ok(Interruptible::Cancelled(())) => {
+                    return self.interrupt_restore(report, saved, AutomaticCheckpoint::Cancel);
+                }
+                Ok(Interruptible::Shutdown(())) => {
+                    return self.interrupt_restore(report, saved, AutomaticCheckpoint::Shutdown);
+                }
             }
             if matches!(report.topology, TopologyOutcome::Applied) {
                 self.coordinator
@@ -721,6 +956,14 @@ where
         }
 
         if profile.scope.includes_windows() {
+            let checkpoint = self.automatic_checkpoint(command_context);
+            if checkpoint != AutomaticCheckpoint::Proceed {
+                let saved = profile
+                    .display_snapshot
+                    .as_ref()
+                    .expect("automatic window restore profiles include displays");
+                return self.interrupt_restore(report, saved, checkpoint);
+            }
             merge_window_report(
                 &mut report,
                 self.windows.restore(
@@ -731,7 +974,29 @@ where
                 ),
             );
         }
-        report
+        Interruptible::Complete(report)
+    }
+
+    fn interrupt_restore(
+        &mut self,
+        report: RestoreReport,
+        saved: &DisplaySnapshot,
+        checkpoint: AutomaticCheckpoint,
+    ) -> Interruptible<RestoreReport> {
+        if checkpoint == AutomaticCheckpoint::Cancel {
+            // evaluate() marks the observed hash attempted before backend mutation. Reset that
+            // marker without erasing a fresh debounce installed by TopologyChanged.
+            self.coordinator.profile_changed();
+        }
+        if matches!(report.topology, TopologyOutcome::Applied) {
+            self.coordinator
+                .suppress_next(saved.clone(), self.clock.monotonic());
+        }
+        match checkpoint {
+            AutomaticCheckpoint::Proceed => Interruptible::Complete(report),
+            AutomaticCheckpoint::Cancel => Interruptible::Cancelled(report),
+            AutomaticCheckpoint::Shutdown => Interruptible::Shutdown(report),
+        }
     }
 
     fn require_exact_monitor_set(
@@ -764,21 +1029,39 @@ where
         }
     }
 
-    fn verify_settled(
+    fn verify_settled_interruptible(
         &mut self,
         saved: &DisplaySnapshot,
         warnings: &mut Vec<String>,
-    ) -> Result<(), String> {
-        let first = self
-            .display
-            .capture(false)
-            .map_err(|error| format!("first settle read failed: {error}"))?;
+        mut command_context: Option<&mut AutomaticCommandContext<'_>>,
+    ) -> Result<Interruptible<()>, String> {
+        let first = self.display.capture(false);
+        match self.automatic_checkpoint(command_context.as_deref_mut()) {
+            AutomaticCheckpoint::Proceed => {}
+            AutomaticCheckpoint::Cancel => return Ok(Interruptible::Cancelled(())),
+            AutomaticCheckpoint::Shutdown => return Ok(Interruptible::Shutdown(())),
+        }
+        let first = match first {
+            Ok(first) => first,
+            Err(error) => return Err(format!("first settle read failed: {error}")),
+        };
         warnings.extend(first.warnings);
         self.clock.sleep(TOPOLOGY_STABLE_INTERVAL);
-        let second = self
-            .display
-            .capture(false)
-            .map_err(|error| format!("second settle read failed: {error}"))?;
+        match self.automatic_checkpoint(command_context.as_deref_mut()) {
+            AutomaticCheckpoint::Proceed => {}
+            AutomaticCheckpoint::Cancel => return Ok(Interruptible::Cancelled(())),
+            AutomaticCheckpoint::Shutdown => return Ok(Interruptible::Shutdown(())),
+        }
+        let second = self.display.capture(false);
+        match self.automatic_checkpoint(command_context) {
+            AutomaticCheckpoint::Proceed => {}
+            AutomaticCheckpoint::Cancel => return Ok(Interruptible::Cancelled(())),
+            AutomaticCheckpoint::Shutdown => return Ok(Interruptible::Shutdown(())),
+        }
+        let second = match second {
+            Ok(second) => second,
+            Err(error) => return Err(format!("second settle read failed: {error}")),
+        };
         warnings.extend(second.warnings);
 
         if !canonical_layout_matches(&first.snapshot, &second.snapshot) {
@@ -787,7 +1070,7 @@ where
         if !canonical_layout_matches(saved, &second.snapshot) {
             return Err("settled display topology does not match the saved profile".into());
         }
-        Ok(())
+        Ok(Interruptible::Complete(()))
     }
 
     fn persist(&mut self, updated: LayoutProfileStore) -> Result<(), LayoutOperationFailure> {
@@ -860,10 +1143,65 @@ where
         (self.emit)(event);
     }
 
-    fn run(mut self, commands: Receiver<LayoutCommand>) {
+    fn run(mut self, commands: Receiver<LayoutCommand>, topology_generation: Arc<AtomicU64>) {
         self.emit_profiles();
+        let mut handled_topology_generation = 0_u64;
         loop {
-            self.poll_automatic();
+            let (_, control) =
+                self.drain_queued_commands(&commands, &mut handled_topology_generation);
+            if control == WorkerControl::Shutdown {
+                break;
+            }
+
+            // A sender increments before enqueueing TopologyChanged. If it is between those
+            // operations, wait for the command instead of starting stale work or busy-spinning.
+            if topology_generation.load(Ordering::SeqCst) != handled_topology_generation {
+                match commands.recv() {
+                    Ok(command) => {
+                        if self.handle_received_command(command, &mut handled_topology_generation)
+                            == WorkerControl::Shutdown
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+                continue;
+            }
+
+            let now = self.clock.monotonic();
+            if self
+                .coordinator
+                .next_deadline()
+                .is_some_and(|deadline| now >= deadline)
+            {
+                let attempt_generation = topology_generation.load(Ordering::SeqCst);
+                if attempt_generation != handled_topology_generation {
+                    match commands.recv() {
+                        Ok(command) => {
+                            if self
+                                .handle_received_command(command, &mut handled_topology_generation)
+                                == WorkerControl::Shutdown
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                    continue;
+                }
+                if self.poll_automatic_with_commands(
+                    &commands,
+                    &topology_generation,
+                    attempt_generation,
+                    &mut handled_topology_generation,
+                ) == WorkerControl::Shutdown
+                {
+                    break;
+                }
+                continue;
+            }
+
             let command = match self.coordinator.next_deadline() {
                 Some(deadline) => {
                     let timeout = deadline.saturating_sub(self.clock.monotonic());
@@ -879,7 +1217,9 @@ where
                 },
             };
             if let Some(command) = command {
-                if self.handle_command(command) == WorkerControl::Shutdown {
+                if self.handle_received_command(command, &mut handled_topology_generation)
+                    == WorkerControl::Shutdown
+                {
                     break;
                 }
             }
@@ -940,6 +1280,20 @@ fn merge_window_report(report: &mut RestoreReport, windows: RestoreReport) {
     report.warnings.extend(windows.warnings);
 }
 
+fn interrupted_restore_result(
+    mut report: RestoreReport,
+    reason: &'static str,
+) -> LayoutOperationResult {
+    if matches!(report.topology, TopologyOutcome::NotRequested) {
+        Ok(LayoutOperationSuccess::Skipped {
+            reason: reason.into(),
+        })
+    } else {
+        report.warnings.push(reason.into());
+        Ok(LayoutOperationSuccess::RestoreCompleted { report })
+    }
+}
+
 fn operation_for_command(command: &LayoutCommand, automatic: bool) -> LayoutOperation {
     match command {
         LayoutCommand::CreateProfile { .. } => LayoutOperation::CreateProfile,
@@ -969,7 +1323,7 @@ fn operation_for_command(command: &LayoutCommand, automatic: bool) -> LayoutOper
 }
 
 pub struct LayoutServiceHandle {
-    commands: Sender<LayoutCommand>,
+    commands: LayoutCommandSender,
     join: Option<JoinHandle<()>>,
 }
 
@@ -978,7 +1332,7 @@ impl LayoutServiceHandle {
         self.commands.send(command)
     }
 
-    pub fn command_sender(&self) -> Sender<LayoutCommand> {
+    pub fn command_sender(&self) -> LayoutCommandSender {
         self.commands.clone()
     }
 
@@ -1002,9 +1356,11 @@ where
     E: Fn(LayoutEvent) + Send + 'static,
 {
     let (commands, receiver) = mpsc::channel();
+    let commands = LayoutCommandSender::new(commands);
+    let topology_generation = commands.topology_generation.clone();
     let join = thread::Builder::new()
         .name("layout-profile-worker".into())
-        .spawn(move || worker.run(receiver))?;
+        .spawn(move || worker.run(receiver, topology_generation))?;
     Ok(LayoutServiceHandle {
         commands,
         join: Some(join),
@@ -1021,6 +1377,8 @@ where
     E: Fn(LayoutEvent) + Send + 'static,
 {
     let (commands, receiver) = mpsc::channel();
+    let commands = LayoutCommandSender::new(commands);
+    let topology_generation = commands.topology_generation.clone();
     let join = thread::Builder::new()
         .name("layout-profile-worker".into())
         .spawn(move || {
@@ -1053,7 +1411,7 @@ where
             if let Some(failure) = persistence_failure {
                 worker = worker.with_unavailable_persistence(failure);
             }
-            worker.run(receiver);
+            worker.run(receiver, topology_generation);
         })?;
     Ok(LayoutServiceHandle {
         commands,

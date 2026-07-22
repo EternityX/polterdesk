@@ -1,6 +1,6 @@
 use std::sync::{mpsc, Arc, Mutex};
 
-use crate::layout::service::{LayoutCommand, LayoutEvent};
+use crate::layout::service::{LayoutCommandSender, LayoutEvent};
 use crate::settings::Settings;
 
 /// Current visibility state of desktop icons.
@@ -63,7 +63,7 @@ pub struct AppState {
     pub listview_hwnd: Option<isize>,
     pub gpui_tx: mpsc::Sender<AppEvent>,
     /// Command-only access to the dedicated layout worker.
-    pub layout_tx: Option<mpsc::Sender<LayoutCommand>>,
+    pub layout_tx: Option<LayoutCommandSender>,
     /// HWND of the WinAPI background thread's unshown top-level notification window.
     /// Set by the WinAPI thread after creation; used by GPUI thread to post messages.
     pub winapi_hwnd: Option<isize>,

@@ -3,11 +3,11 @@ pub mod hotkey;
 pub mod tray;
 
 use crate::app_state::{AppEvent, SharedState, ToggleState};
-use crate::layout::service::LayoutCommand;
+use crate::layout::service::{LayoutCommand, LayoutCommandSender};
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
-use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::GUID_DEVINTERFACE_MONITOR;
@@ -62,7 +62,7 @@ pub const WM_SHUTDOWN: u32 = 0x0403; // WM_APP + 3
 
 struct WindowContext {
     state: SharedState,
-    layout_tx: Option<Sender<LayoutCommand>>,
+    layout_tx: Option<LayoutCommandSender>,
 }
 
 enum WinapiReady {
@@ -349,7 +349,7 @@ fn device_change_metadata(lparam: LPARAM) -> (Option<u32>, bool) {
     (Some(device_type), is_monitor_interface)
 }
 
-pub fn enqueue_topology_changed(sender: Option<&Sender<LayoutCommand>>) {
+pub fn enqueue_topology_changed(sender: Option<&LayoutCommandSender>) {
     if let Some(sender) = sender {
         let _ = sender.send(LayoutCommand::TopologyChanged);
     }

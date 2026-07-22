@@ -1,6 +1,6 @@
 use polterdesk::layout::service::{
-    LayoutCommand, LayoutEvent, LayoutOperation, LayoutOperationFailure, LayoutOperationSuccess,
-    ProfileRestoreAvailability, ProfileStatus,
+    LayoutCommand, LayoutCommandSender, LayoutEvent, LayoutOperation, LayoutOperationFailure,
+    LayoutOperationSuccess, ProfileRestoreAvailability, ProfileStatus,
 };
 use polterdesk::layout::{
     DpiOutcome, ProfileScope, ProfileSummary, RestoreReport, SkippedWindow, TopologyOutcome,
@@ -412,6 +412,7 @@ fn notification_policy_accepts_display_and_monitor_interface_changes_only() {
 #[test]
 fn topology_enqueue_uses_a_dedicated_command_sender() {
     let (sender, receiver) = mpsc::channel();
+    let sender = LayoutCommandSender::new(sender);
 
     enqueue_topology_changed(Some(&sender));
 

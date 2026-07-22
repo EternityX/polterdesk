@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -57,6 +57,15 @@ struct FakeDisplayState {
     clock: Option<ManualClock>,
     capture_latency: Duration,
     monitor_latency: Duration,
+    capture_count: usize,
+    capture_block: Option<CaptureBlock>,
+}
+
+#[derive(Clone)]
+struct CaptureBlock {
+    call_number: usize,
+    started: mpsc::SyncSender<()>,
+    released: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[derive(Clone, Default)]
@@ -65,6 +74,8 @@ struct FakeDisplay(Arc<Mutex<FakeDisplayState>>);
 impl DisplayBackend for FakeDisplay {
     fn capture(&mut self, experimental_dpi: bool) -> Result<DisplayCapture, DisplayError> {
         let mut state = self.0.lock().expect("fake display state");
+        state.capture_count += 1;
+        let capture_count = state.capture_count;
         state
             .calls
             .push(format!("display.capture:{experimental_dpi}"));
@@ -75,7 +86,19 @@ impl DisplayBackend for FakeDisplay {
             .unwrap_or_else(|| Err(DisplayError::Platform("unexpected capture".into())));
         let clock = state.clock.clone();
         let latency = state.capture_latency;
+        let capture_block = state
+            .capture_block
+            .clone()
+            .filter(|block| block.call_number == capture_count);
         drop(state);
+        if let Some(block) = capture_block {
+            block.started.send(()).expect("signal blocked capture");
+            let (released, wake) = &*block.released;
+            let mut released = released.lock().expect("capture release state");
+            while !*released {
+                released = wake.wait(released).expect("wait for capture release");
+            }
+        }
         if let Some(clock) = clock {
             clock.advance(latency);
         }
@@ -993,6 +1016,155 @@ fn layout_service_spawned_worker_is_the_backend_owner_and_shuts_down_cleanly() {
     assert!(backend_threads
         .iter()
         .all(|thread| *thread != caller_thread));
+}
+
+#[test]
+fn layout_service_queued_controls_cancel_a_blocked_automatic_restore() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let clock = ManualClock::default();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    let (capture_started_tx, capture_started_rx) = mpsc::sync_channel(1);
+    let capture_released = Arc::new((Mutex::new(false), Condvar::new()));
+
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..4).map(|_| Ok(vec![monitor("A")])));
+        state.restores.push_back(successful_display_restore());
+        state.capture_block = Some(CaptureBlock {
+            call_number: 2,
+            started: capture_started_tx,
+            released: capture_released.clone(),
+        });
+    }
+    windows.0.lock().unwrap().restores.push_back(RestoreReport {
+        restored_windows: 1,
+        ..RestoreReport::default()
+    });
+
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("combined".into()),
+        ..LayoutProfileStore::default()
+    };
+    store
+        .profiles
+        .push(profile("combined", ProfileScope::DisplaysAndWindows, saved));
+    let (events, emit) = event_log();
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        windows.clone(),
+        clock.clone(),
+        emit,
+    )
+    .with_automatic_experimental_dpi(true)
+    .with_automatic_restore_maximized_windows(true);
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+
+    let service = spawn_layout_worker(worker).expect("spawn layout worker");
+    capture_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("second automatic capture should block");
+
+    let commands = service.command_sender();
+    let generation_before = commands.topology_generation();
+    commands.send(LayoutCommand::TopologyChanged).unwrap();
+    assert_eq!(
+        commands.topology_generation(),
+        generation_before + 1,
+        "topology generation must advance while the worker is still blocked"
+    );
+    commands
+        .send(LayoutCommand::ArmProfile { profile_id: None })
+        .unwrap();
+    commands
+        .send(LayoutCommand::SetRestoreMaximizedWindows { enabled: false })
+        .unwrap();
+    commands
+        .send(LayoutCommand::SetExperimentalDpi { enabled: false })
+        .unwrap();
+    commands.send(LayoutCommand::Shutdown).unwrap();
+    assert_eq!(
+        commands.topology_generation(),
+        generation_before + 1,
+        "non-topology commands must not advance topology generation"
+    );
+
+    {
+        let (released, wake) = &*capture_released;
+        *released.lock().expect("capture release state") = true;
+        wake.notify_all();
+    }
+    service.shutdown_and_join().expect("shutdown layout worker");
+
+    assert!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| !call.starts_with("display.restore")),
+        "queued controls must prevent a stale display restore"
+    );
+    assert!(
+        windows
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| !call.starts_with("window.restore")),
+        "queued controls must prevent a stale window restore"
+    );
+    let finished_operations: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            LayoutEvent::OperationFinished { operation, .. } => Some(operation.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        finished_operations,
+        vec![
+            LayoutOperation::TopologyChanged,
+            LayoutOperation::TopologyChanged,
+            LayoutOperation::ArmProfile { profile_id: None },
+            LayoutOperation::SetRestoreMaximizedWindows { enabled: false },
+            LayoutOperation::SetExperimentalDpi { enabled: false },
+            LayoutOperation::Shutdown,
+        ],
+        "the cancellation checkpoint must preserve queued-command FIFO order"
+    );
 }
 
 #[test]
