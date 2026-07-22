@@ -1,7 +1,9 @@
 use crate::app_state::{AppEvent, SharedState};
+use crate::layout::service::{LayoutCommand, LayoutEvent};
 use crate::settings::{
     CloseBehavior, HotkeyBinding, MinimizeBehavior, Modifier, Settings, VirtualKey,
 };
+use crate::ui::layouts_tab::LayoutsTab;
 use crate::ui::theme::HideIconsTheme;
 use gpui::*;
 use gpui_component::link::Link;
@@ -16,13 +18,15 @@ enum SettingsTab {
     Icons,
     Taskbar,
     System,
+    Layouts,
     About,
 }
 
-const TAB_ORDER: [SettingsTab; 4] = [
+const TAB_ORDER: [SettingsTab; 5] = [
     SettingsTab::Icons,
     SettingsTab::Taskbar,
     SettingsTab::System,
+    SettingsTab::Layouts,
     SettingsTab::About,
 ];
 
@@ -35,6 +39,7 @@ pub struct SettingsView {
     hotkey_focus: FocusHandle,
     taskbar_hotkey_focus: FocusHandle,
     active_tab: SettingsTab,
+    pub(crate) layouts: LayoutsTab,
     state: SharedState,
     #[allow(dead_code)]
     event_tx: mpsc::Sender<AppEvent>,
@@ -45,7 +50,8 @@ impl SettingsView {
         settings: Settings,
         event_tx: mpsc::Sender<AppEvent>,
         state: SharedState,
-        cx: &mut App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
             settings,
@@ -56,6 +62,7 @@ impl SettingsView {
             hotkey_focus: cx.focus_handle(),
             taskbar_hotkey_focus: cx.focus_handle(),
             active_tab: SettingsTab::Icons,
+            layouts: LayoutsTab::new(window, cx),
             state,
             event_tx,
         }
@@ -142,7 +149,7 @@ impl SettingsView {
 
     /// Persists settings to disk, syncs shared state, updates startup, and
     /// re-registers hotkeys on the WinAPI thread.
-    fn apply_settings(&mut self) {
+    pub(crate) fn apply_settings(&mut self) {
         let _ = self.settings.save();
         crate::startup::set_startup(self.settings.start_with_windows);
 
@@ -166,8 +173,30 @@ impl SettingsView {
         }
     }
 
+    pub fn handle_layout_event(&mut self, event: LayoutEvent, cx: &mut Context<Self>) {
+        self.layouts.apply_event(event);
+        cx.notify();
+    }
+
+    pub(crate) fn send_layout_command(&mut self, command: LayoutCommand) {
+        let sender = self.state.lock().unwrap().layout_tx.clone();
+        match sender {
+            Some(sender) => match sender.send(command.clone()) {
+                Ok(()) => self.layouts.model.mark_command_sent(&command),
+                Err(_) => self
+                    .layouts
+                    .model
+                    .set_local_error("The layout service is no longer available."),
+            },
+            None => self
+                .layouts
+                .model
+                .set_local_error("The layout service could not be started."),
+        }
+    }
+
     /// Renders a toggle switch with a label.
-    fn render_toggle(
+    pub(crate) fn render_toggle(
         id: &str,
         enabled: bool,
         label: &str,
@@ -626,6 +655,9 @@ impl Render for SettingsView {
             SettingsTab::Icons => self.render_icons_tab(cx),
             SettingsTab::Taskbar => self.render_taskbar_tab(cx),
             SettingsTab::System => self.render_system_tab(cx),
+            SettingsTab::Layouts => self
+                .layouts
+                .render(self.settings.experimental_dpi_restore, cx),
             SettingsTab::About => self.render_about_tab(cx),
         };
 
@@ -672,6 +704,7 @@ impl Render for SettingsView {
                         .child(Tab::new().flex_1().label("Icons"))
                         .child(Tab::new().flex_1().label("Taskbar"))
                         .child(Tab::new().flex_1().label("System"))
+                        .child(Tab::new().flex_1().label("Layouts"))
                         .child(Tab::new().flex_1().label("About")),
                 ),
             )

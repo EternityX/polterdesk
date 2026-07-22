@@ -1,7 +1,7 @@
 use polterdesk::layout::display::{DisplayBackend, DisplayCapture, DisplayError};
 use polterdesk::layout::service::{
     spawn_layout_worker, Clock, LayoutCommand, LayoutEvent, LayoutOperation,
-    LayoutOperationSuccess, LayoutWorker,
+    LayoutOperationSuccess, LayoutWorker, ProfileRestoreAvailability,
 };
 use polterdesk::layout::windows::{WindowBackend, WindowError};
 use polterdesk::layout::{
@@ -295,7 +295,11 @@ fn layout_service_create_and_update_capture_only_the_profile_scope() {
 
     assert_eq!(
         display.0.lock().unwrap().calls,
-        vec!["display.capture:true"]
+        vec![
+            "display.capture:true",
+            "display.current_monitors",
+            "display.current_monitors"
+        ]
     );
     assert_eq!(windows.0.lock().unwrap().calls, vec!["window.capture"]);
     let saved = LayoutProfileStore::load_from(&temp.path).unwrap();
@@ -841,4 +845,408 @@ fn layout_service_events_cross_app_event_boundary_and_state_holds_only_a_sender(
     let (gpui_tx, _gpui_rx) = mpsc::channel();
     let state = AppState::new(Settings::default(), gpui_tx);
     assert!(state.lock().unwrap().layout_tx.is_none());
+}
+
+#[test]
+fn layout_service_profiles_changed_reports_structured_restore_availability() {
+    let cases = [
+        (
+            Ok(vec![monitor("A")]),
+            topology(vec![entry("A", 0, true)]),
+            ProfileRestoreAvailability::Ready,
+        ),
+        (
+            Ok(vec![monitor("A")]),
+            topology(vec![entry("A", 0, true), entry("B", 1920, false)]),
+            ProfileRestoreAvailability::Missing { count: 1 },
+        ),
+        (
+            Ok(vec![monitor("A"), monitor("B")]),
+            topology(vec![entry("A", 0, true)]),
+            ProfileRestoreAvailability::Extra { count: 1 },
+        ),
+        (
+            Ok(vec![monitor("A"), monitor("A")]),
+            topology(vec![entry("A", 0, true)]),
+            ProfileRestoreAvailability::Ambiguous,
+        ),
+        (
+            Err(DisplayError::Platform("CCD query unavailable".into())),
+            topology(vec![entry("A", 0, true)]),
+            ProfileRestoreAvailability::Unavailable {
+                reason: "CCD query unavailable".into(),
+            },
+        ),
+    ];
+
+    for (current, saved, expected) in cases {
+        let temp = TempStore::new();
+        let display = FakeDisplay::default();
+        display
+            .0
+            .lock()
+            .unwrap()
+            .current_monitors
+            .push_back(current);
+        let (events, emit) = event_log();
+        let mut store = LayoutProfileStore::default();
+        store
+            .profiles
+            .push(profile("display", ProfileScope::DisplaysOnly, saved));
+        let mut worker = LayoutWorker::new(
+            store,
+            temp.path.clone(),
+            display,
+            FakeWindow::default(),
+            ManualClock::default(),
+            emit,
+        );
+
+        worker.handle_command(LayoutCommand::RefreshProfiles);
+
+        let events = events.lock().unwrap();
+        let availability = events.iter().find_map(|event| match event {
+            LayoutEvent::ProfilesChanged { profiles, .. } => profiles
+                .iter()
+                .find(|profile| profile.summary.id == "display")
+                .map(|profile| profile.restore_availability.clone()),
+            _ => None,
+        });
+        assert_eq!(availability, Some(expected));
+    }
+}
+
+#[test]
+fn layout_service_window_only_profile_is_ready_without_querying_displays() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "windows",
+        ProfileScope::WindowsOnly,
+        DisplaySnapshot::default(),
+    ));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        ManualClock::default(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::RefreshProfiles);
+
+    assert!(display.0.lock().unwrap().calls.is_empty());
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::ProfilesChanged { profiles, .. }
+            if profiles[0].restore_availability == ProfileRestoreAvailability::Ready
+    )));
+}
+
+#[test]
+fn layout_service_reemits_availability_after_stable_topology_processing() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = ManualClock::default();
+    let observed = topology(vec![entry("A", 0, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: observed.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: observed,
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend([Ok(vec![monitor("A")]), Ok(vec![monitor("A")])]);
+    }
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("display".into()),
+        ..LayoutProfileStore::default()
+    };
+    store.profiles.push(profile(
+        "display",
+        ProfileScope::DisplaysOnly,
+        topology(vec![entry("A", 0, true), entry("B", 1920, false)]),
+    ));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display,
+        FakeWindow::default(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+    worker.poll_automatic();
+
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::ProfilesChanged { profiles, .. }
+            if profiles[0].restore_availability
+                == ProfileRestoreAvailability::Missing { count: 1 }
+    )));
+}
+
+#[test]
+fn layout_service_recomputes_availability_after_topology_change_without_armed_profile() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = ManualClock::default();
+    let observed = topology(vec![entry("A", 0, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: observed.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: observed,
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend([Ok(vec![monitor("A")]), Ok(vec![monitor("A")])]);
+    }
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "display",
+        ProfileScope::DisplaysOnly,
+        topology(vec![entry("A", 0, true), entry("B", 1920, false)]),
+    ));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display,
+        FakeWindow::default(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+    worker.poll_automatic();
+
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::ProfilesChanged { profiles, armed_profile_id: None }
+            if profiles[0].restore_availability
+                == ProfileRestoreAvailability::Missing { count: 1 }
+    )));
+}
+
+#[test]
+fn layout_service_monitor_query_failure_invalidates_stale_restore_availability() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = ManualClock::default();
+    let observed = topology(vec![entry("A", 0, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: observed.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: observed,
+                warnings: Vec::new(),
+            }),
+        ]);
+        state.current_monitors.extend([
+            Ok(vec![monitor("A")]),
+            Err(DisplayError::Platform("monitor query failed".into())),
+        ]);
+    }
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "display",
+        ProfileScope::DisplaysOnly,
+        topology(vec![entry("A", 0, true)]),
+    ));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display,
+        FakeWindow::default(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+    worker.poll_automatic();
+
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::ProfilesChanged { profiles, .. }
+            if matches!(
+                &profiles[0].restore_availability,
+                ProfileRestoreAvailability::Unavailable { reason }
+                    if reason.contains("monitor query failed")
+            )
+    )));
+}
+
+#[test]
+fn layout_service_topology_notification_immediately_invalidates_restore_readiness() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "display",
+        ProfileScope::DisplaysOnly,
+        topology(vec![entry("A", 0, true)]),
+    ));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        ManualClock::default(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+
+    assert!(display.0.lock().unwrap().calls.is_empty());
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::ProfilesChanged { profiles, .. }
+            if matches!(
+                &profiles[0].restore_availability,
+                ProfileRestoreAvailability::Unavailable { reason }
+                    if reason.contains("unavailable")
+            )
+    )));
+}
+
+#[test]
+fn layout_service_capture_failure_invalidates_stale_restore_availability() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    display
+        .0
+        .lock()
+        .unwrap()
+        .captures
+        .push_back(Err(DisplayError::Platform(
+            "topology capture failed".into(),
+        )));
+    let clock = ManualClock::default();
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "display",
+        ProfileScope::DisplaysOnly,
+        topology(vec![entry("A", 0, true)]),
+    ));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display,
+        FakeWindow::default(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::ProfilesChanged { profiles, .. }
+            if matches!(
+                &profiles[0].restore_availability,
+                ProfileRestoreAvailability::Unavailable { reason }
+                    if reason.contains("topology capture failed")
+            )
+    )));
+}
+
+#[test]
+fn layout_service_dpi_setting_command_updates_automatic_restore_immediately() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = ManualClock::default();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..3).map(|_| Ok(vec![monitor("A")])));
+        state.restores.push_back(successful_display_restore());
+    }
+    let (_events, emit) = event_log();
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("display".into()),
+        ..LayoutProfileStore::default()
+    };
+    store
+        .profiles
+        .push(profile("display", ProfileScope::DisplaysOnly, saved));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::SetExperimentalDpi { enabled: true });
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+    worker.poll_automatic();
+
+    assert!(display
+        .0
+        .lock()
+        .unwrap()
+        .calls
+        .contains(&"display.restore:true".into()));
 }

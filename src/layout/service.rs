@@ -38,6 +38,9 @@ pub enum LayoutCommand {
         profile_id: Option<String>,
     },
     TopologyChanged,
+    SetExperimentalDpi {
+        enabled: bool,
+    },
     RefreshProfiles,
     Shutdown,
 }
@@ -50,6 +53,7 @@ pub enum LayoutOperation {
     DeleteProfile { profile_id: String },
     ArmProfile { profile_id: Option<String> },
     TopologyChanged,
+    SetExperimentalDpi { enabled: bool },
     RefreshProfiles,
     Shutdown,
 }
@@ -88,6 +92,9 @@ pub enum LayoutOperationSuccess {
     },
     ProfilesRefreshed,
     TopologyChangeQueued,
+    ExperimentalDpiChanged {
+        enabled: bool,
+    },
     WaitingForMonitors {
         missing: usize,
     },
@@ -102,10 +109,27 @@ pub enum LayoutOperationSuccess {
 
 pub type LayoutOperationResult = Result<LayoutOperationSuccess, LayoutOperationFailure>;
 
+/// Transient safety state for a profile restore against the currently connected monitors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileRestoreAvailability {
+    Ready,
+    Missing { count: usize },
+    Extra { count: usize },
+    Ambiguous,
+    Unavailable { reason: String },
+}
+
+/// A persisted profile summary paired with worker-computed transient restore safety.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileStatus {
+    pub summary: ProfileSummary,
+    pub restore_availability: ProfileRestoreAvailability,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutEvent {
     ProfilesChanged {
-        profiles: Vec<ProfileSummary>,
+        profiles: Vec<ProfileStatus>,
         armed_profile_id: Option<String>,
     },
     OperationStarted {
@@ -268,8 +292,18 @@ where
             }
             LayoutCommand::TopologyChanged => {
                 self.coordinator.topology_changed(self.clock.monotonic());
+                // Fail closed while the debounced/stable connected set is being recomputed.
+                self.emit_profiles_with_current(None);
                 (
                     Ok(LayoutOperationSuccess::TopologyChangeQueued),
+                    WorkerControl::Continue,
+                    false,
+                )
+            }
+            LayoutCommand::SetExperimentalDpi { enabled } => {
+                self.automatic_experimental_dpi = enabled;
+                (
+                    Ok(LayoutOperationSuccess::ExperimentalDpiChanged { enabled }),
                     WorkerControl::Continue,
                     false,
                 )
@@ -303,25 +337,41 @@ where
             return;
         }
 
-        let Some(profile_id) = self.store.armed_profile_id.clone() else {
+        if !self
+            .store
+            .profiles
+            .iter()
+            .any(|profile| profile.scope.includes_displays())
+        {
             self.coordinator.cancel_pending();
+            self.emit_profiles_with_current(None);
             return;
         };
-        let operation = LayoutOperation::RestoreProfile {
-            profile_id: profile_id.clone(),
-            automatic: true,
-        };
+        let armed_profile_id = self.store.armed_profile_id.clone();
+        let operation =
+            armed_profile_id
+                .as_ref()
+                .map_or(LayoutOperation::TopologyChanged, |profile_id| {
+                    LayoutOperation::RestoreProfile {
+                        profile_id: profile_id.clone(),
+                        automatic: true,
+                    }
+                });
         let capture = match self.display.capture(false) {
             Ok(capture) => capture,
             Err(error) => {
                 self.coordinator.cancel_pending();
+                let reason = error.to_string();
+                let availability_error =
+                    Err(super::display::DisplayError::Platform(reason.clone()));
+                self.emit_profiles_with_current(Some(&availability_error));
                 self.emit(LayoutEvent::OperationStarted {
                     operation: operation.clone(),
                 });
                 self.emit(LayoutEvent::OperationFinished {
                     operation,
                     result: Err(LayoutOperationFailure::new(format!(
-                        "automatic topology read failed: {error}"
+                        "automatic topology read failed: {reason}"
                     ))),
                 });
                 return;
@@ -331,13 +381,17 @@ where
             Ok(monitors) => monitors,
             Err(error) => {
                 self.coordinator.cancel_pending();
+                let reason = error.to_string();
+                let availability_error =
+                    Err(super::display::DisplayError::Platform(reason.clone()));
+                self.emit_profiles_with_current(Some(&availability_error));
                 self.emit(LayoutEvent::OperationStarted {
                     operation: operation.clone(),
                 });
                 self.emit(LayoutEvent::OperationFinished {
                     operation,
                     result: Err(LayoutOperationFailure::new(format!(
-                        "automatic connected-monitor read failed: {error}"
+                        "automatic connected-monitor read failed: {reason}"
                     ))),
                 });
                 return;
@@ -347,6 +401,12 @@ where
             self.coordinator
                 .record_read(now, capture.snapshot, connected_monitors)
         else {
+            return;
+        };
+
+        let Some(profile_id) = armed_profile_id else {
+            let current_monitors = Ok(observed.connected_monitors);
+            self.emit_profiles_with_current(Some(&current_monitors));
             return;
         };
 
@@ -367,57 +427,55 @@ where
                 LayoutOperationFailure::new("window-only profiles cannot be armed"),
             ),
             Some(profile) => {
-                let Some(saved) = profile.display_snapshot.as_ref() else {
-                    self.emit(LayoutEvent::OperationFinished {
-                        operation,
-                        result: Err(LayoutOperationFailure::new(
-                            "armed display profile has no display snapshot",
-                        )),
-                    });
-                    return;
-                };
-                match self.coordinator.evaluate(now, &observed, saved) {
-                    AutoRestoreDecision::Restore => self.restore_profile_command(
-                        &profile.id,
-                        self.automatic_experimental_dpi,
-                        true,
-                    ),
-                    AutoRestoreDecision::WaitingForMonitors { missing } => {
-                        Ok(LayoutOperationSuccess::WaitingForMonitors { missing })
-                    }
-                    AutoRestoreDecision::ExtraMonitors { extra } => {
-                        Ok(LayoutOperationSuccess::Skipped {
-                            reason: format!(
-                                "automatic restore requires the exact monitor set; {extra} extra monitor(s) present"
-                            ),
-                        })
-                    }
-                    AutoRestoreDecision::AmbiguousMonitors => {
-                        Ok(LayoutOperationSuccess::Skipped {
-                            reason: "automatic restore monitor identity is ambiguous".into(),
-                        })
-                    }
-                    AutoRestoreDecision::AlreadyMatching => {
-                        Ok(LayoutOperationSuccess::NoChange {
-                            reason: "current topology already canonically matches the armed profile"
-                                .into(),
-                        })
-                    }
-                    AutoRestoreDecision::AlreadyAttempted => {
-                        Ok(LayoutOperationSuccess::NoChange {
-                            reason: "automatic restore was already attempted for this topology"
-                                .into(),
-                        })
-                    }
-                    AutoRestoreDecision::SuppressedSelfEvent => {
-                        Ok(LayoutOperationSuccess::NoChange {
-                            reason: "suppressed self-generated topology event".into(),
-                        })
-                    }
+                match profile.display_snapshot.as_ref() {
+                    None => Err(LayoutOperationFailure::new(
+                        "armed display profile has no display snapshot",
+                    )),
+                    Some(saved) => match self.coordinator.evaluate(now, &observed, saved) {
+                        AutoRestoreDecision::Restore => self.restore_profile_command(
+                            &profile.id,
+                            self.automatic_experimental_dpi,
+                            true,
+                        ),
+                        AutoRestoreDecision::WaitingForMonitors { missing } => {
+                            Ok(LayoutOperationSuccess::WaitingForMonitors { missing })
+                        }
+                        AutoRestoreDecision::ExtraMonitors { extra } => {
+                            Ok(LayoutOperationSuccess::Skipped {
+                                reason: format!(
+                                    "automatic restore requires the exact monitor set; {extra} extra monitor(s) present"
+                                ),
+                            })
+                        }
+                        AutoRestoreDecision::AmbiguousMonitors => {
+                            Ok(LayoutOperationSuccess::Skipped {
+                                reason: "automatic restore monitor identity is ambiguous".into(),
+                            })
+                        }
+                        AutoRestoreDecision::AlreadyMatching => {
+                            Ok(LayoutOperationSuccess::NoChange {
+                                reason: "current topology already canonically matches the armed profile"
+                                    .into(),
+                            })
+                        }
+                        AutoRestoreDecision::AlreadyAttempted => {
+                            Ok(LayoutOperationSuccess::NoChange {
+                                reason: "automatic restore was already attempted for this topology"
+                                    .into(),
+                            })
+                        }
+                        AutoRestoreDecision::SuppressedSelfEvent => {
+                            Ok(LayoutOperationSuccess::NoChange {
+                                reason: "suppressed self-generated topology event".into(),
+                            })
+                        }
+                    },
                 }
             }
         };
         self.emit(LayoutEvent::OperationFinished { operation, result });
+        let current_monitors = Ok(observed.connected_monitors);
+        self.emit_profiles_with_current(Some(&current_monitors));
     }
 
     fn create_profile(
@@ -730,13 +788,31 @@ where
         }
     }
 
-    fn emit_profiles(&self) {
+    fn emit_profiles(&mut self) {
+        let current_monitors = self
+            .store
+            .profiles
+            .iter()
+            .any(|profile| profile.scope.includes_displays())
+            .then(|| self.display.current_monitors());
+        self.emit_profiles_with_current(current_monitors.as_ref());
+    }
+
+    fn emit_profiles_with_current(
+        &self,
+        current_monitors: Option<
+            &Result<Vec<super::MonitorFingerprint>, super::display::DisplayError>,
+        >,
+    ) {
         self.emit(LayoutEvent::ProfilesChanged {
             profiles: self
                 .store
                 .profiles
                 .iter()
-                .map(ProfileSummary::from)
+                .map(|profile| ProfileStatus {
+                    summary: ProfileSummary::from(profile),
+                    restore_availability: profile_restore_availability(profile, current_monitors),
+                })
                 .collect(),
             armed_profile_id: self.store.armed_profile_id.clone(),
         });
@@ -773,6 +849,48 @@ where
     }
 }
 
+fn profile_restore_availability(
+    profile: &LayoutProfile,
+    current_monitors: Option<&Result<Vec<super::MonitorFingerprint>, super::display::DisplayError>>,
+) -> ProfileRestoreAvailability {
+    if !profile.scope.includes_displays() {
+        return ProfileRestoreAvailability::Ready;
+    }
+    let Some(saved) = profile.display_snapshot.as_ref() else {
+        return ProfileRestoreAvailability::Unavailable {
+            reason: "display profile has no display snapshot".into(),
+        };
+    };
+    let Some(current_monitors) = current_monitors else {
+        return ProfileRestoreAvailability::Unavailable {
+            reason: "current monitor state is unavailable".into(),
+        };
+    };
+    let current_monitors = match current_monitors {
+        Ok(monitors) => monitors,
+        Err(error) => {
+            return ProfileRestoreAvailability::Unavailable {
+                reason: error.to_string(),
+            };
+        }
+    };
+    let saved_monitors: Vec<_> = saved
+        .entries
+        .iter()
+        .map(|entry| entry.monitor.clone())
+        .collect();
+    match match_monitors(&saved_monitors, current_monitors) {
+        Ok(_) => ProfileRestoreAvailability::Ready,
+        Err(MonitorMatchError::Missing { saved_indices }) => ProfileRestoreAvailability::Missing {
+            count: saved_indices.len(),
+        },
+        Err(MonitorMatchError::Extra { current_indices }) => ProfileRestoreAvailability::Extra {
+            count: current_indices.len(),
+        },
+        Err(MonitorMatchError::Ambiguous { .. }) => ProfileRestoreAvailability::Ambiguous,
+    }
+}
+
 fn merge_window_report(report: &mut RestoreReport, windows: RestoreReport) {
     report.restored_windows = report
         .restored_windows
@@ -801,6 +919,9 @@ fn operation_for_command(command: &LayoutCommand, automatic: bool) -> LayoutOper
             profile_id: profile_id.clone(),
         },
         LayoutCommand::TopologyChanged => LayoutOperation::TopologyChanged,
+        LayoutCommand::SetExperimentalDpi { enabled } => {
+            LayoutOperation::SetExperimentalDpi { enabled: *enabled }
+        }
         LayoutCommand::RefreshProfiles => LayoutOperation::RefreshProfiles,
         LayoutCommand::Shutdown => LayoutOperation::Shutdown,
     }

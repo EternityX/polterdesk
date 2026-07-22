@@ -3,28 +3,128 @@ pub mod hotkey;
 pub mod tray;
 
 use crate::app_state::{AppEvent, SharedState, ToggleState};
+use crate::layout::service::LayoutCommand;
+use std::ffi::c_void;
+use std::io;
+use std::mem::size_of;
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Devices::Display::GUID_DEVINTERFACE_MONITOR;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA,
-    HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_HOTKEY, WM_TIMER, WNDCLASSW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterDeviceNotificationW, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, DEVICE_NOTIFY_WINDOW_HANDLE,
+    DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, GWLP_USERDATA, HDEVNOTIFY, MSG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DEVICECHANGE, WM_HOTKEY, WM_QUIT, WM_TIMER,
+    WNDCLASSW,
 };
+
+/// Pure policy for deciding which broadcast notifications represent monitor topology changes.
+pub fn should_enqueue_topology(
+    message: u32,
+    device_event: u32,
+    device_type: Option<u32>,
+    is_monitor_interface: bool,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, WM_DEVICECHANGE,
+        WM_DISPLAYCHANGE,
+    };
+
+    message == WM_DISPLAYCHANGE
+        || (message == WM_DEVICECHANGE
+            && matches!(device_event, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE)
+            && device_type == Some(DBT_DEVTYP_DEVICEINTERFACE.0)
+            && is_monitor_interface)
+}
+
+pub fn should_shutdown_winapi(message: u32) -> bool {
+    message == WM_SHUTDOWN
+}
+
+pub fn shutdown_allows_join(
+    startup_failed: bool,
+    window_posted: bool,
+    thread_posted: bool,
+    thread_finished: bool,
+) -> bool {
+    startup_failed || window_posted || thread_posted || thread_finished
+}
 
 const TIMER_NATIVE_CHECK: usize = 100;
 const NATIVE_CHECK_INTERVAL_MS: u32 = 250;
 /// Custom message posted by the GPUI thread to trigger hotkey re-registration.
 pub const WM_REREGISTER_HOTKEY: u32 = 0x0402; // WM_APP + 2
+/// Custom message posted by the GPUI thread to stop the background message loop.
+pub const WM_SHUTDOWN: u32 = 0x0403; // WM_APP + 3
 
-/// Spawns the WinAPI background thread with its own message pump.
-pub fn spawn(state: SharedState) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        run_message_loop(state);
-    })
+struct WindowContext {
+    state: SharedState,
+    layout_tx: Option<Sender<LayoutCommand>>,
 }
 
-fn run_message_loop(state: SharedState) {
+enum WinapiReady {
+    Window { hwnd: isize, thread_id: u32 },
+    Failed,
+}
+
+pub struct WinapiThreadHandle {
+    join: thread::JoinHandle<()>,
+    ready: WinapiReady,
+}
+
+impl WinapiThreadHandle {
+    pub fn shutdown_and_join(self) -> io::Result<()> {
+        let (startup_failed, window_posted, thread_posted) = match self.ready {
+            WinapiReady::Window { hwnd, thread_id } => {
+                // SAFETY: Readiness is sent only after the owning thread creates its window and
+                // message queue. The thread-message fallback cannot be lost before that point.
+                let window_posted = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        WM_SHUTDOWN,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .is_ok()
+                };
+                let thread_posted = !window_posted
+                    && unsafe {
+                        PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok()
+                    };
+                (false, window_posted, thread_posted)
+            }
+            WinapiReady::Failed => (true, false, false),
+        };
+        if !shutdown_allows_join(
+            startup_failed,
+            window_posted,
+            thread_posted,
+            self.join.is_finished(),
+        ) {
+            return Err(io::Error::other(
+                "could not signal the WinAPI background thread",
+            ));
+        }
+        self.join
+            .join()
+            .map_err(|_| io::Error::other("WinAPI background thread panicked"))
+    }
+}
+
+/// Spawns the WinAPI background thread with its own message pump.
+pub fn spawn(state: SharedState) -> WinapiThreadHandle {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let join = thread::spawn(move || {
+        run_message_loop(state, ready_tx);
+    });
+    let ready = ready_rx.recv().unwrap_or(WinapiReady::Failed);
+    WinapiThreadHandle { join, ready }
+}
+
+fn run_message_loop(state: SharedState, ready_tx: SyncSender<WinapiReady>) {
     unsafe {
         let class_name = windows::core::HSTRING::from("PolterdeskMsgWnd");
         let wc = WNDCLASSW {
@@ -35,7 +135,8 @@ fn run_message_loop(state: SharedState) {
         // SAFETY: Registering a window class with valid function pointer and class name.
         RegisterClassW(&wc);
 
-        // SAFETY: Creating a message-only window with HWND_MESSAGE as parent.
+        // SAFETY: A null parent and no WS_VISIBLE bit create an unshown top-level window.
+        // Unlike HWND_MESSAGE, it receives broadcast display-change messages.
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             &class_name,
@@ -45,28 +146,39 @@ fn run_message_loop(state: SharedState) {
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             None,
             None,
         );
         if hwnd.is_err() {
-            eprintln!("Failed to create message-only window");
+            let _ = ready_tx.send(WinapiReady::Failed);
+            eprintln!("Failed to create WinAPI notification window");
             return;
         }
         let hwnd = hwnd.unwrap();
 
-        // Store state pointer in window user data so wnd_proc can access it.
-        // Box::into_raw leaks the clone; it's freed after the message loop exits.
-        let state_ptr = Box::into_raw(Box::new(state.clone()));
+        // Store the shared app state and a dedicated layout sender in window user data.
+        // The topology-notification path uses only the sender and never locks AppState.
+        let layout_tx = state.lock().unwrap().layout_tx.clone();
+        let context_ptr = Box::into_raw(Box::new(WindowContext {
+            state: state.clone(),
+            layout_tx,
+        }));
         // SAFETY: Setting user data on our own valid window.
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, context_ptr as isize);
 
-        // Store the message-only window HWND so the GPUI thread can post messages
+        // Store the notification window HWND so the GPUI thread can post messages.
         {
             let mut guard = state.lock().unwrap();
             guard.winapi_hwnd = Some(hwnd.0 as isize);
         }
+
+        let monitor_notification = register_monitor_notifications(hwnd);
+        let _ = ready_tx.send(WinapiReady::Window {
+            hwnd: hwnd.0 as isize,
+            thread_id: windows::Win32::System::Threading::GetCurrentThreadId(),
+        });
 
         // Register hotkeys
         {
@@ -183,9 +295,63 @@ fn run_message_loop(state: SharedState) {
         hotkey::unregister(hwnd);
         hotkey::unregister_taskbar(hwnd);
         tray::remove(hwnd);
+        if let Some(notification) = monitor_notification {
+            if let Err(error) = UnregisterDeviceNotification(notification) {
+                eprintln!("Failed to unregister monitor notifications: {error}");
+            }
+        }
 
-        // Free the state pointer we stored in user data
-        let _ = Box::from_raw(state_ptr);
+        // Free the context pointer we stored in user data.
+        let _ = Box::from_raw(context_ptr);
+    }
+}
+
+unsafe fn register_monitor_notifications(hwnd: HWND) -> Option<HDEVNOTIFY> {
+    let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+        dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+        dbcc_devicetype: windows::Win32::UI::WindowsAndMessaging::DBT_DEVTYP_DEVICEINTERFACE.0,
+        dbcc_classguid: GUID_DEVINTERFACE_MONITOR,
+        ..Default::default()
+    };
+    // SAFETY: The filter has the documented device-interface layout and remains valid for the call.
+    match unsafe {
+        RegisterDeviceNotificationW(
+            HANDLE(hwnd.0),
+            (&raw const filter).cast::<c_void>(),
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    } {
+        Ok(notification) => Some(notification),
+        Err(error) => {
+            // Older/restricted systems may reject registration; WM_DISPLAYCHANGE remains active.
+            eprintln!("Monitor device notifications are unavailable: {error}");
+            None
+        }
+    }
+}
+
+fn device_change_metadata(lparam: LPARAM) -> (Option<u32>, bool) {
+    if lparam.0 == 0 {
+        return (None, false);
+    }
+    // SAFETY: WM_DEVICECHANGE documents lParam as a DEV_BROADCAST_HDR pointer for the
+    // arrival/removal events considered by should_enqueue_topology.
+    let header = unsafe { &*(lparam.0 as *const DEV_BROADCAST_HDR) };
+    let device_type = header.dbch_devicetype.0;
+    let is_monitor_interface = device_type
+        == windows::Win32::UI::WindowsAndMessaging::DBT_DEVTYP_DEVICEINTERFACE.0
+        && usize::try_from(header.dbch_size)
+            .is_ok_and(|size| size >= size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>())
+        && unsafe {
+            (*(lparam.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W)).dbcc_classguid
+                == GUID_DEVINTERFACE_MONITOR
+        };
+    (Some(device_type), is_monitor_interface)
+}
+
+pub fn enqueue_topology_changed(sender: Option<&Sender<LayoutCommand>>) {
+    if let Some(sender) = sender {
+        let _ = sender.send(LayoutCommand::TopologyChanged);
     }
 }
 
@@ -320,11 +486,33 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // Retrieve state pointer from window user data
-    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedState;
-    if !state_ptr.is_null() {
-        // SAFETY: state_ptr is valid for the lifetime of the window (set in run_message_loop).
-        let state = unsafe { &*state_ptr };
+    // Retrieve the window context from user data.
+    let context_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowContext;
+    if !context_ptr.is_null() {
+        // SAFETY: context_ptr is valid for the lifetime of the message loop.
+        let context = unsafe { &*context_ptr };
+        let state = &context.state;
+
+        let device_event = wparam.0 as u32;
+        let reads_device_header = msg == WM_DEVICECHANGE
+            && matches!(
+                device_event,
+                windows::Win32::UI::WindowsAndMessaging::DBT_DEVICEARRIVAL
+                    | windows::Win32::UI::WindowsAndMessaging::DBT_DEVICEREMOVECOMPLETE
+            );
+        let (device_type, is_monitor_interface) = if reads_device_header {
+            device_change_metadata(lparam)
+        } else {
+            (None, false)
+        };
+        if should_enqueue_topology(msg, device_event, device_type, is_monitor_interface) {
+            enqueue_topology_changed(context.layout_tx.as_ref());
+        }
+        if should_shutdown_winapi(msg) {
+            // SAFETY: This runs on the WinAPI thread and terminates its own message loop.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
 
         match msg {
             WM_COMMAND => {

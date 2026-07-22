@@ -73,7 +73,7 @@ fn main() {
 
     // Spawn the WinAPI background thread (hotkey, tray, mouse hook).
     // Done before the font wait so the tray icon appears promptly at boot.
-    let _winapi_handle = winapi_thread::spawn(state.clone());
+    let mut winapi_handle = Some(winapi_thread::spawn(state.clone()));
 
     // At logon the Windows Font Cache Service may still be starting, which makes
     // gpui::Application::new() -> WindowsPlatform::new() fail in DirectWrite and show a
@@ -92,14 +92,14 @@ fn main() {
             let tx = guard.gpui_tx.clone();
             let start_minimized = s.start_minimized;
             drop(guard);
-            let handle = ui::open_settings(cx, s, tx, state.clone());
+            let settings_window = ui::open_settings(cx, s, tx, state.clone());
             // If "start minimized" is enabled, hide the window immediately
             if start_minimized {
-                if let Some(h) = handle {
-                    ui::hide_window(h, cx);
+                if let Some(settings_window) = settings_window.as_ref() {
+                    ui::hide_window(settings_window.handle, cx);
                 }
             }
-            handle
+            settings_window
         };
 
         // Poll the event channel on a 50ms interval
@@ -110,9 +110,9 @@ fn main() {
                     .await;
 
                 // Check if the window was minimized - behavior depends on settings
-                if let Some(handle) = settings_window {
+                if let Some(settings_window) = settings_window.as_ref() {
                     let _ = cx.update(|cx| {
-                        ui::check_minimize_behavior(handle, &state, cx);
+                        ui::check_minimize_behavior(settings_window.handle, &state, cx);
                     });
                 }
 
@@ -121,13 +121,18 @@ fn main() {
                     match event {
                         AppEvent::SettingsWindowRequested => {
                             // Re-show the existing window instead of opening a new one
-                            if let Some(handle) = settings_window {
+                            if let Some(settings_window) = settings_window.as_ref() {
                                 let _ = cx.update(|cx| {
-                                    ui::show_window(handle, cx);
+                                    ui::show_window(settings_window.handle, cx);
                                 });
                             }
                         }
                         AppEvent::ExitRequested => {
+                            if let Some(handle) = winapi_handle.take() {
+                                if let Err(error) = handle.shutdown_and_join() {
+                                    eprintln!("Failed to stop WinAPI background thread: {error}");
+                                }
+                            }
                             // Restore icons and taskbar before quitting
                             {
                                 let mut guard = state.lock().unwrap();
@@ -158,23 +163,32 @@ fn main() {
                             return Ok::<_, anyhow::Error>(());
                         }
                         AppEvent::HotkeyConflict(_binding) => {
-                            if let Some(handle) = settings_window {
+                            if let Some(settings_window) = settings_window.as_ref() {
                                 let _ = cx.update(|cx| {
-                                    ui::show_window(handle, cx);
+                                    ui::show_window(settings_window.handle, cx);
                                 });
                             }
                         }
                         AppEvent::TaskbarHotkeyConflict(_binding) => {
-                            if let Some(handle) = settings_window {
+                            if let Some(settings_window) = settings_window.as_ref() {
                                 let _ = cx.update(|cx| {
-                                    ui::show_window(handle, cx);
+                                    ui::show_window(settings_window.handle, cx);
                                 });
                             }
                         }
                         AppEvent::NativeToggleDetected
                         | AppEvent::ToggleTriggered
                         | AppEvent::TaskbarToggleTriggered => {}
-                        AppEvent::Layout(_event) => {}
+                        AppEvent::Layout(event) => {
+                            if let Some(settings_window) = settings_window.as_ref() {
+                                let view = settings_window.view.clone();
+                                let _ = cx.update(|cx| {
+                                    view.update(cx, |view, cx| {
+                                        view.handle_layout_event(event, cx);
+                                    });
+                                });
+                            }
+                        }
                     }
                 }
             }

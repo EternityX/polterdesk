@@ -64,7 +64,7 @@ pub struct AppState {
     pub gpui_tx: mpsc::Sender<AppEvent>,
     /// Command-only access to the dedicated layout worker.
     pub layout_tx: Option<mpsc::Sender<LayoutCommand>>,
-    /// HWND of the WinAPI background thread's message-only window.
+    /// HWND of the WinAPI background thread's unshown top-level notification window.
     /// Set by the WinAPI thread after creation; used by GPUI thread to post messages.
     pub winapi_hwnd: Option<isize>,
 }
