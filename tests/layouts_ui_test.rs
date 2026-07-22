@@ -12,6 +12,7 @@ use polterdesk::winapi_thread::{
     shutdown_allows_join, WM_SHUTDOWN,
 };
 use std::sync::mpsc;
+use std::time::Duration;
 use windows::Win32::UI::WindowsAndMessaging::{
     DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, WM_DEVICECHANGE,
     WM_DISPLAYCHANGE,
@@ -107,15 +108,22 @@ fn layouts_view_model_turns_actions_into_commands_and_tracks_events() {
     });
 
     assert_eq!(
-        model.command_for("desk", LayoutAction::Restore, true),
+        model.command_for("desk", LayoutAction::Restore, true, true),
         Ok(LayoutCommand::RestoreProfile {
             profile_id: "desk".into(),
             experimental_dpi: true,
+            restore_maximized_windows: true,
         })
     );
     assert_eq!(
-        model.command_for("desk", LayoutAction::ArmToggle, false),
+        model.command_for("desk", LayoutAction::ArmToggle, false, false),
         Ok(LayoutCommand::ArmProfile { profile_id: None })
+    );
+
+    model.mark_command_sent(&LayoutCommand::SetRestoreMaximizedWindows { enabled: true });
+    assert_eq!(
+        model.busy_operation(),
+        Some(&LayoutOperation::SetRestoreMaximizedWindows { enabled: true })
     );
 
     let operation = LayoutOperation::UpdateProfile {
@@ -268,6 +276,55 @@ fn layouts_restore_status_keeps_successful_and_noop_outcomes_neutral() {
 
         assert_eq!(model.status_tone(), StatusTone::Neutral);
     }
+}
+
+#[test]
+fn layouts_automatic_no_change_notice_expires_after_four_seconds() {
+    let mut model = LayoutsViewModel::default();
+    let dismissal = model
+        .apply_event(LayoutEvent::OperationFinished {
+            operation: LayoutOperation::RestoreProfile {
+                profile_id: "desk".into(),
+                automatic: true,
+            },
+            result: Ok(LayoutOperationSuccess::NoChange {
+                reason: "current topology already canonically matches the armed profile".into(),
+            }),
+        })
+        .expect("automatic no-change notices should be transient");
+
+    assert_eq!(dismissal.delay(), Duration::from_secs(4));
+    assert!(model
+        .status_message()
+        .unwrap()
+        .contains("current topology already"));
+    assert!(model.dismiss_status(dismissal.revision()));
+    assert_eq!(model.status_message(), None);
+}
+
+#[test]
+fn layouts_stale_notice_timer_does_not_clear_a_newer_status() {
+    let mut model = LayoutsViewModel::default();
+    let dismissal = model
+        .apply_event(LayoutEvent::OperationFinished {
+            operation: LayoutOperation::RestoreProfile {
+                profile_id: "desk".into(),
+                automatic: true,
+            },
+            result: Ok(LayoutOperationSuccess::NoChange {
+                reason: "current topology already canonically matches the armed profile".into(),
+            }),
+        })
+        .expect("automatic no-change notices should be transient");
+
+    model.apply_event(LayoutEvent::OperationStarted {
+        operation: LayoutOperation::UpdateProfile {
+            profile_id: "desk".into(),
+        },
+    });
+
+    assert!(!model.dismiss_status(dismissal.revision()));
+    assert!(model.status_message().unwrap().contains("Updating profile"));
 }
 
 #[test]

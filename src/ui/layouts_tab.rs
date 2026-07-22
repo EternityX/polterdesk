@@ -11,6 +11,9 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{Input, InputState};
 use gpui_component::radio::RadioGroup;
+use std::time::Duration;
+
+const AUTOMATIC_NO_CHANGE_NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutAction {
@@ -26,6 +29,22 @@ pub enum StatusTone {
     Neutral,
     Warning,
     Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusDismissal {
+    revision: u64,
+    delay: Duration,
+}
+
+impl StatusDismissal {
+    pub fn revision(self) -> u64 {
+        self.revision
+    }
+
+    pub fn delay(self) -> Duration {
+        self.delay
+    }
 }
 
 impl StatusTone {
@@ -83,6 +102,7 @@ pub struct LayoutsViewModel {
     busy_operation: Option<LayoutOperation>,
     status_message: Option<String>,
     status_tone: StatusTone,
+    status_revision: u64,
 }
 
 impl Default for LayoutsViewModel {
@@ -96,6 +116,7 @@ impl Default for LayoutsViewModel {
             busy_operation: None,
             status_message: None,
             status_tone: StatusTone::Neutral,
+            status_revision: 0,
         }
     }
 }
@@ -112,6 +133,7 @@ impl LayoutsViewModel {
     pub fn begin_create(&mut self) {
         self.creating = true;
         self.status_message = None;
+        self.bump_status_revision();
     }
 
     pub fn cancel_create(&mut self) {
@@ -141,7 +163,11 @@ impl LayoutsViewModel {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy_operation.is_some()
+        self.busy_operation().is_some()
+    }
+
+    pub fn busy_operation(&self) -> Option<&LayoutOperation> {
+        self.busy_operation.as_ref()
     }
 
     pub fn status_message(&self) -> Option<&str> {
@@ -155,6 +181,7 @@ impl LayoutsViewModel {
     pub fn set_local_error(&mut self, message: impl Into<String>) {
         self.status_tone = StatusTone::Error;
         self.status_message = Some(message.into());
+        self.bump_status_revision();
     }
 
     pub fn mark_command_sent(&mut self, command: &LayoutCommand) {
@@ -177,11 +204,15 @@ impl LayoutsViewModel {
             LayoutCommand::SetExperimentalDpi { enabled } => {
                 LayoutOperation::SetExperimentalDpi { enabled: *enabled }
             }
+            LayoutCommand::SetRestoreMaximizedWindows { enabled } => {
+                LayoutOperation::SetRestoreMaximizedWindows { enabled: *enabled }
+            }
             LayoutCommand::RefreshProfiles => LayoutOperation::RefreshProfiles,
             LayoutCommand::Shutdown => LayoutOperation::Shutdown,
         });
         self.status_tone = StatusTone::Neutral;
         self.status_message = Some("Layout command queued…".into());
+        self.bump_status_revision();
     }
 
     pub fn save_create(&self, experimental_dpi: bool) -> Result<LayoutCommand, LayoutActionError> {
@@ -230,6 +261,7 @@ impl LayoutsViewModel {
         profile_id: &str,
         action: LayoutAction,
         experimental_dpi: bool,
+        restore_maximized_windows: bool,
     ) -> Result<LayoutCommand, LayoutActionError> {
         let state = self.action_state(profile_id, action);
         if !state.enabled {
@@ -243,6 +275,7 @@ impl LayoutsViewModel {
             LayoutAction::Restore => LayoutCommand::RestoreProfile {
                 profile_id: profile_id.into(),
                 experimental_dpi,
+                restore_maximized_windows,
             },
             LayoutAction::Update => LayoutCommand::UpdateProfile {
                 profile_id: profile_id.into(),
@@ -258,7 +291,17 @@ impl LayoutsViewModel {
         })
     }
 
-    pub fn apply_event(&mut self, event: LayoutEvent) {
+    pub fn apply_event(&mut self, event: LayoutEvent) -> Option<StatusDismissal> {
+        let dismiss_automatically = matches!(
+            &event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    automatic: true,
+                    ..
+                },
+                result: Ok(LayoutOperationSuccess::NoChange { .. }),
+            }
+        );
         match event {
             LayoutEvent::ProfilesChanged {
                 profiles,
@@ -272,6 +315,7 @@ impl LayoutsViewModel {
                 self.status_tone = StatusTone::Neutral;
                 self.status_message =
                     Some(format!("{}…", operation_present_participle(&operation)));
+                self.bump_status_revision();
             }
             LayoutEvent::OperationFinished { operation, result } => {
                 self.busy_operation = None;
@@ -285,11 +329,30 @@ impl LayoutsViewModel {
                 let status = format_operation_result(&operation, &result);
                 self.status_tone = status.tone;
                 self.status_message = Some(status.message);
+                self.bump_status_revision();
                 if create_succeeded {
                     self.cancel_create();
                 }
             }
         }
+        dismiss_automatically.then_some(StatusDismissal {
+            revision: self.status_revision,
+            delay: AUTOMATIC_NO_CHANGE_NOTICE_DURATION,
+        })
+    }
+
+    pub fn dismiss_status(&mut self, revision: u64) -> bool {
+        if self.status_revision != revision || self.status_message.is_none() {
+            return false;
+        }
+        self.status_message = None;
+        self.status_tone = StatusTone::Neutral;
+        self.bump_status_revision();
+        true
+    }
+
+    fn bump_status_revision(&mut self) {
+        self.status_revision = self.status_revision.wrapping_add(1);
     }
 }
 
@@ -325,6 +388,9 @@ fn operation_present_participle(operation: &LayoutOperation) -> &'static str {
         LayoutOperation::ArmProfile { .. } => "Updating auto-restore",
         LayoutOperation::TopologyChanged => "Checking display changes",
         LayoutOperation::SetExperimentalDpi { .. } => "Updating DPI restore setting",
+        LayoutOperation::SetRestoreMaximizedWindows { .. } => {
+            "Updating maximized-window restore setting"
+        }
         LayoutOperation::RefreshProfiles => "Refreshing profiles",
         LayoutOperation::Shutdown => "Stopping layout service",
     }
@@ -357,6 +423,9 @@ fn operation_label(operation: &LayoutOperation) -> &'static str {
         LayoutOperation::ArmProfile { .. } => "Auto-restore change",
         LayoutOperation::TopologyChanged => "Display-change check",
         LayoutOperation::SetExperimentalDpi { .. } => "DPI restore setting change",
+        LayoutOperation::SetRestoreMaximizedWindows { .. } => {
+            "Maximized-window restore setting change"
+        }
         LayoutOperation::RefreshProfiles => "Profile refresh",
         LayoutOperation::Shutdown => "Layout service shutdown",
     }
@@ -385,6 +454,12 @@ fn format_success(success: &LayoutOperationSuccess) -> OperationStatus {
         }
         LayoutOperationSuccess::ExperimentalDpiChanged { enabled: false } => {
             neutral("Experimental DPI restoration disabled.")
+        }
+        LayoutOperationSuccess::RestoreMaximizedWindowsChanged { enabled: true } => {
+            neutral("Maximized-window restoration enabled.")
+        }
+        LayoutOperationSuccess::RestoreMaximizedWindowsChanged { enabled: false } => {
+            neutral("Maximized-window restoration disabled.")
         }
         LayoutOperationSuccess::WaitingForMonitors { missing } => {
             warning(format!("Waiting for {missing} missing monitor(s)."))
@@ -506,8 +581,8 @@ impl LayoutsTab {
         }
     }
 
-    pub fn apply_event(&mut self, event: LayoutEvent) {
-        self.model.apply_event(event);
+    pub fn apply_event(&mut self, event: LayoutEvent) -> Option<StatusDismissal> {
+        self.model.apply_event(event)
     }
 
     pub fn reset_create_form(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
@@ -516,7 +591,12 @@ impl LayoutsTab {
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
-    pub fn render(&self, experimental_dpi_restore: bool, cx: &mut Context<SettingsView>) -> Div {
+    pub fn render(
+        &self,
+        experimental_dpi_restore: bool,
+        restore_maximized_windows: bool,
+        cx: &mut Context<SettingsView>,
+    ) -> Div {
         let busy = self.model.is_busy();
         let profiles = self.model.profiles().to_vec();
         let creating = self.model.is_creating();
@@ -594,6 +674,28 @@ impl LayoutsTab {
                             .text_xs()
                             .text_color(HideIconsTheme::text_secondary())
                             .child("Warning: this opt-in uses unsupported Windows display APIs. A Windows update or display driver may reject or change the result."),
+                    )
+                    .child(SettingsView::render_toggle(
+                        "restore-maximized-windows-toggle",
+                        restore_maximized_windows,
+                        "Restore maximized windows",
+                        |this, _, _, cx| {
+                            this.settings.restore_maximized_windows =
+                                !this.settings.restore_maximized_windows;
+                            let enabled = this.settings.restore_maximized_windows;
+                            this.apply_settings();
+                            this.send_layout_command(
+                                LayoutCommand::SetRestoreMaximizedWindows { enabled },
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(HideIconsTheme::text_secondary())
+                            .child("Opt in only if needed: Windows may activate or reorder a window while restoring its maximized state."),
                     ),
             );
 
@@ -830,11 +932,13 @@ fn profile_action_button(
         state.explanation.as_deref(),
         cx.listener(move |this, _, _, cx| {
             let experimental_dpi = this.settings.experimental_dpi_restore;
-            match this
-                .layouts
-                .model
-                .command_for(&id, action, experimental_dpi)
-            {
+            let restore_maximized_windows = this.settings.restore_maximized_windows;
+            match this.layouts.model.command_for(
+                &id,
+                action,
+                experimental_dpi,
+                restore_maximized_windows,
+            ) {
                 Ok(command) => this.send_layout_command(command),
                 Err(error) => this.layouts.model.set_local_error(error.message),
             }

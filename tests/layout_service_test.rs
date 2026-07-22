@@ -3,7 +3,7 @@ use polterdesk::layout::service::{
     spawn_layout_worker, Clock, LayoutCommand, LayoutEvent, LayoutOperation,
     LayoutOperationSuccess, LayoutWorker, ProfileRestoreAvailability,
 };
-use polterdesk::layout::windows::{WindowBackend, WindowError};
+use polterdesk::layout::windows::{WindowBackend, WindowError, WindowRestorePolicy};
 use polterdesk::layout::{
     DisplayEntry, DisplaySnapshot, DpiOutcome, LayoutProfile, LayoutProfileStore,
     MonitorFingerprint, ProfileScope, Rect, RestoreReport, TopologyOutcome, WindowGeometry,
@@ -133,9 +133,12 @@ impl WindowBackend for FakeWindow {
             .unwrap_or_else(|| Err(WindowError::Platform("unexpected capture".into())))
     }
 
-    fn restore(&mut self, _saved: &[WindowSnapshot]) -> RestoreReport {
+    fn restore(&mut self, _saved: &[WindowSnapshot], policy: WindowRestorePolicy) -> RestoreReport {
         let mut state = self.0.lock().expect("fake window state");
-        state.calls.push("window.restore".into());
+        state.calls.push(format!(
+            "window.restore:{}",
+            policy.allow_activating_maximize
+        ));
         state.restores.pop_front().unwrap_or_default()
     }
 }
@@ -441,6 +444,7 @@ fn layout_service_manual_restore_requires_exact_set_and_settles_before_windows()
     worker.handle_command(LayoutCommand::RestoreProfile {
         profile_id: "combined".into(),
         experimental_dpi: true,
+        restore_maximized_windows: false,
     });
 
     assert_eq!(
@@ -452,7 +456,10 @@ fn layout_service_manual_restore_requires_exact_set_and_settles_before_windows()
             "display.capture:false",
         ]
     );
-    assert_eq!(windows.0.lock().unwrap().calls, vec!["window.restore"]);
+    assert_eq!(
+        windows.0.lock().unwrap().calls,
+        vec!["window.restore:false"]
+    );
     assert_eq!(
         *clock.sleeps.lock().unwrap(),
         vec![Duration::from_millis(500)]
@@ -467,6 +474,81 @@ fn layout_service_manual_restore_requires_exact_set_and_settles_before_windows()
             && report.restored_windows == 1
             && report.warnings == ["one elevated window skipped"]
     )));
+}
+
+#[test]
+fn layout_service_maximized_window_policy_flows_to_manual_and_automatic_restore() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let clock = ManualClock::default();
+    let (_events, emit) = event_log();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..3).map(|_| Ok(vec![monitor("A")])));
+        state.restores.push_back(successful_display_restore());
+    }
+    windows
+        .0
+        .lock()
+        .unwrap()
+        .restores
+        .extend([RestoreReport::default(), RestoreReport::default()]);
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("combined".into()),
+        ..Default::default()
+    };
+    store.profiles.extend([
+        profile("combined", ProfileScope::DisplaysAndWindows, saved.clone()),
+        profile("windows", ProfileScope::WindowsOnly, saved),
+    ]);
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display,
+        windows.clone(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::SetRestoreMaximizedWindows { enabled: true });
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+    worker.poll_automatic();
+    worker.handle_command(LayoutCommand::RestoreProfile {
+        profile_id: "windows".into(),
+        experimental_dpi: false,
+        restore_maximized_windows: false,
+    });
+
+    assert_eq!(
+        windows.0.lock().unwrap().calls,
+        vec!["window.restore:true", "window.restore:false"]
+    );
 }
 
 #[test]
@@ -502,6 +584,7 @@ fn layout_service_manual_missing_or_extra_monitors_is_a_safe_non_apply_report() 
         worker.handle_command(LayoutCommand::RestoreProfile {
             profile_id: "display".into(),
             experimental_dpi: false,
+            restore_maximized_windows: false,
         });
 
         assert_eq!(

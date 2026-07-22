@@ -871,7 +871,7 @@ where
 
 pub trait WindowBackend {
     fn capture(&mut self) -> Result<Vec<WindowSnapshot>, WindowError>;
-    fn restore(&mut self, saved: &[WindowSnapshot]) -> RestoreReport;
+    fn restore(&mut self, saved: &[WindowSnapshot], policy: WindowRestorePolicy) -> RestoreReport;
 }
 
 #[derive(Default)]
@@ -892,7 +892,7 @@ impl WindowBackend for WindowsWindowBackend {
         capture_window_snapshots(&windows, &monitors)
     }
 
-    fn restore(&mut self, saved: &[WindowSnapshot]) -> RestoreReport {
+    fn restore(&mut self, saved: &[WindowSnapshot], policy: WindowRestorePolicy) -> RestoreReport {
         let _dpi_context = match ThreadDpiContext::per_monitor_v2() {
             Ok(context) => context,
             Err(error) => {
@@ -905,11 +905,7 @@ impl WindowBackend for WindowsWindowBackend {
                 return report;
             }
         };
-        restore_window_snapshots(
-            &mut WindowsWindowIo::default(),
-            saved,
-            WindowRestorePolicy::default(),
-        )
+        restore_window_snapshots(&mut WindowsWindowIo::default(), saved, policy)
     }
 }
 

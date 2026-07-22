@@ -5,7 +5,7 @@ use super::coordinator::{
 };
 use super::display::{canonical_layout_matches, DisplayBackend, WindowsDisplayBackend};
 use super::matching::{match_monitors, MonitorMatchError};
-use super::windows::{WindowBackend, WindowsWindowBackend};
+use super::windows::{WindowBackend, WindowRestorePolicy, WindowsWindowBackend};
 use super::{
     DisplaySnapshot, LayoutProfile, LayoutProfileStore, ProfileScope, ProfileSummary,
     RestoreReport, TopologyOutcome,
@@ -30,6 +30,7 @@ pub enum LayoutCommand {
     RestoreProfile {
         profile_id: String,
         experimental_dpi: bool,
+        restore_maximized_windows: bool,
     },
     DeleteProfile {
         profile_id: String,
@@ -39,6 +40,9 @@ pub enum LayoutCommand {
     },
     TopologyChanged,
     SetExperimentalDpi {
+        enabled: bool,
+    },
+    SetRestoreMaximizedWindows {
         enabled: bool,
     },
     RefreshProfiles,
@@ -54,6 +58,7 @@ pub enum LayoutOperation {
     ArmProfile { profile_id: Option<String> },
     TopologyChanged,
     SetExperimentalDpi { enabled: bool },
+    SetRestoreMaximizedWindows { enabled: bool },
     RefreshProfiles,
     Shutdown,
 }
@@ -93,6 +98,9 @@ pub enum LayoutOperationSuccess {
     ProfilesRefreshed,
     TopologyChangeQueued,
     ExperimentalDpiChanged {
+        enabled: bool,
+    },
+    RestoreMaximizedWindowsChanged {
         enabled: bool,
     },
     WaitingForMonitors {
@@ -199,6 +207,7 @@ where
     emit: E,
     coordinator: AutoRestoreCoordinator,
     automatic_experimental_dpi: bool,
+    automatic_restore_maximized_windows: bool,
     next_profile_sequence: u64,
     persistence_failure: Option<String>,
 }
@@ -233,6 +242,7 @@ where
             emit,
             coordinator: AutoRestoreCoordinator::new(),
             automatic_experimental_dpi: false,
+            automatic_restore_maximized_windows: false,
             next_profile_sequence: 0,
             persistence_failure: None,
         }
@@ -240,6 +250,11 @@ where
 
     pub fn with_automatic_experimental_dpi(mut self, enabled: bool) -> Self {
         self.automatic_experimental_dpi = enabled;
+        self
+    }
+
+    pub fn with_automatic_restore_maximized_windows(mut self, enabled: bool) -> Self {
+        self.automatic_restore_maximized_windows = enabled;
         self
     }
 
@@ -277,8 +292,13 @@ where
             LayoutCommand::RestoreProfile {
                 profile_id,
                 experimental_dpi,
+                restore_maximized_windows,
             } => (
-                self.restore_profile_command(&profile_id, experimental_dpi, false),
+                self.restore_profile_command(
+                    &profile_id,
+                    experimental_dpi,
+                    restore_maximized_windows,
+                ),
                 WorkerControl::Continue,
                 false,
             ),
@@ -304,6 +324,14 @@ where
                 self.automatic_experimental_dpi = enabled;
                 (
                     Ok(LayoutOperationSuccess::ExperimentalDpiChanged { enabled }),
+                    WorkerControl::Continue,
+                    false,
+                )
+            }
+            LayoutCommand::SetRestoreMaximizedWindows { enabled } => {
+                self.automatic_restore_maximized_windows = enabled;
+                (
+                    Ok(LayoutOperationSuccess::RestoreMaximizedWindowsChanged { enabled }),
                     WorkerControl::Continue,
                     false,
                 )
@@ -436,7 +464,7 @@ where
                         AutoRestoreDecision::Restore => self.restore_profile_command(
                             &profile.id,
                             self.automatic_experimental_dpi,
-                            true,
+                            self.automatic_restore_maximized_windows,
                         ),
                         AutoRestoreDecision::WaitingForMonitors { missing } => {
                             Ok(LayoutOperationSuccess::WaitingForMonitors { missing })
@@ -636,7 +664,7 @@ where
         &mut self,
         profile_id: &str,
         experimental_dpi: bool,
-        _automatic: bool,
+        restore_maximized_windows: bool,
     ) -> LayoutOperationResult {
         let Some(profile) = self
             .store
@@ -650,7 +678,7 @@ where
             )));
         };
         Ok(LayoutOperationSuccess::RestoreCompleted {
-            report: self.restore_profile(&profile, experimental_dpi),
+            report: self.restore_profile(&profile, experimental_dpi, restore_maximized_windows),
         })
     }
 
@@ -658,6 +686,7 @@ where
         &mut self,
         profile: &LayoutProfile,
         experimental_dpi: bool,
+        restore_maximized_windows: bool,
     ) -> RestoreReport {
         let mut report = RestoreReport::default();
         if profile.scope.includes_displays() {
@@ -692,7 +721,15 @@ where
         }
 
         if profile.scope.includes_windows() {
-            merge_window_report(&mut report, self.windows.restore(&profile.window_snapshots));
+            merge_window_report(
+                &mut report,
+                self.windows.restore(
+                    &profile.window_snapshots,
+                    WindowRestorePolicy {
+                        allow_activating_maximize: restore_maximized_windows,
+                    },
+                ),
+            );
         }
         report
     }
@@ -923,6 +960,9 @@ fn operation_for_command(command: &LayoutCommand, automatic: bool) -> LayoutOper
         LayoutCommand::SetExperimentalDpi { enabled } => {
             LayoutOperation::SetExperimentalDpi { enabled: *enabled }
         }
+        LayoutCommand::SetRestoreMaximizedWindows { enabled } => {
+            LayoutOperation::SetRestoreMaximizedWindows { enabled: *enabled }
+        }
         LayoutCommand::RefreshProfiles => LayoutOperation::RefreshProfiles,
         LayoutCommand::Shutdown => LayoutOperation::Shutdown,
     }
@@ -974,6 +1014,7 @@ where
 pub fn spawn_windows_layout_worker<E>(
     store_path: PathBuf,
     automatic_experimental_dpi: bool,
+    automatic_restore_maximized_windows: bool,
     emit: E,
 ) -> io::Result<LayoutServiceHandle>
 where
@@ -1007,7 +1048,8 @@ where
                 SystemClock::default(),
                 emit,
             )
-            .with_automatic_experimental_dpi(automatic_experimental_dpi);
+            .with_automatic_experimental_dpi(automatic_experimental_dpi)
+            .with_automatic_restore_maximized_windows(automatic_restore_maximized_windows);
             if let Some(failure) = persistence_failure {
                 worker = worker.with_unavailable_persistence(failure);
             }

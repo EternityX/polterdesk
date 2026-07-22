@@ -46,6 +46,7 @@ fn main() {
             layout::service::spawn_windows_layout_worker(
                 store_path,
                 settings.experimental_dpi_restore,
+                settings.restore_maximized_windows,
                 move |event| {
                     let _ = layout_events.send(AppEvent::from(event));
                 },

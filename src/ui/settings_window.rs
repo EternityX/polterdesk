@@ -174,7 +174,17 @@ impl SettingsView {
     }
 
     pub fn handle_layout_event(&mut self, event: LayoutEvent, cx: &mut Context<Self>) {
-        self.layouts.apply_event(event);
+        if let Some(dismissal) = self.layouts.apply_event(event) {
+            cx.spawn(async move |view, cx| {
+                Timer::after(dismissal.delay()).await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.layouts.model.dismiss_status(dismissal.revision()) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -644,9 +654,11 @@ impl Render for SettingsView {
             SettingsTab::Icons => self.render_icons_tab(cx),
             SettingsTab::Taskbar => self.render_taskbar_tab(cx),
             SettingsTab::System => self.render_system_tab(cx),
-            SettingsTab::Layouts => self
-                .layouts
-                .render(self.settings.experimental_dpi_restore, cx),
+            SettingsTab::Layouts => self.layouts.render(
+                self.settings.experimental_dpi_restore,
+                self.settings.restore_maximized_windows,
+                cx,
+            ),
             SettingsTab::About => self.render_about_tab(cx),
         };
 
