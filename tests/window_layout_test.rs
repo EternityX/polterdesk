@@ -1055,7 +1055,7 @@ fn window_restore_does_not_map_distinct_saved_monitors_to_one_current_monitor() 
 
 #[cfg(windows)]
 #[test]
-#[ignore = "requires an interactive Windows desktop; capture is read-only"]
+#[ignore = "read-only capture; requires an interactive Windows desktop"]
 fn live_windows_window_capture_returns_only_identified_windows() {
     use polterdesk::layout::windows::{WindowBackend, WindowsWindowBackend};
     use windows::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, GetShellWindow};
@@ -1080,17 +1080,17 @@ fn live_windows_window_capture_returns_only_identified_windows() {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "requires an interactive Windows desktop; restores captured placements as a no-op"]
-fn live_windows_window_restore_is_a_strict_noop() {
+#[ignore = "read-only geometry precondition; requires an interactive Windows desktop"]
+fn live_windows_window_capture_returns_well_formed_geometry() {
     use polterdesk::layout::windows::{WindowBackend, WindowsWindowBackend};
     let mut backend = WindowsWindowBackend::new();
-    let before = backend.capture().unwrap();
-    let report = backend.restore(&before);
-    let after = backend.capture().unwrap();
-    assert_eq!(
-        report.restored_windows + report.skipped_windows.len(),
-        before.len()
+    let windows = backend.capture().unwrap();
+    assert!(
+        !windows.is_empty(),
+        "open an ordinary desktop window before running this read-only precondition check"
     );
-    assert!(report.indeterminate_windows.is_empty());
-    assert_eq!(before, after);
+    assert!(windows.iter().all(|window| window.geometry.width > 0
+        && window.geometry.height > 0
+        && window.geometry.dpi > 0
+        && !window.monitor.edid_hash.is_empty()));
 }

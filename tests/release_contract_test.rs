@@ -1,5 +1,44 @@
 use std::path::Path;
 
+fn ignored_test_bodies(source: &str) -> Vec<(&str, &str)> {
+    let mut bodies = Vec::new();
+    let mut remaining = source;
+
+    while let Some(ignore_offset) = remaining.find("\n#[ignore") {
+        let ignored = &remaining[ignore_offset..];
+        let function_offset = ignored
+            .find("\nfn ")
+            .expect("an ignored test must be followed by a function");
+        let function = &ignored[function_offset + 4..];
+        let name_end = function
+            .find('(')
+            .expect("an ignored test function must have parameters");
+        let body_start = function
+            .find('{')
+            .expect("an ignored test function must have a body");
+        let mut depth = 0usize;
+        let mut body_end = None;
+        for (offset, character) in function[body_start..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(body_start + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body_end = body_end.expect("an ignored test function body must be balanced");
+        bodies.push((&function[..name_end], &function[body_start..body_end]));
+        remaining = &function[body_end..];
+    }
+
+    bodies
+}
+
 #[test]
 fn build_resources_are_generated_outside_tracked_assets() {
     let build_script = include_str!("../build.rs");
@@ -31,5 +70,48 @@ fn ci_runs_the_pure_unit_test_aggregator() {
     assert!(
         !workflow.contains("run: cargo test --lib"),
         "cargo test --lib does not execute the project's tests/unit.rs aggregator"
+    );
+}
+
+#[test]
+fn ignored_tests_cannot_reach_live_restore_entry_points() {
+    const FORBIDDEN: &[&str] = &[
+        ".restore(",
+        "DisplayBackend::restore",
+        "WindowBackend::restore",
+        "WindowsDisplayBackend::restore",
+        "WindowsWindowBackend::restore",
+        "restore_display_topology(",
+        "restore_window_snapshots(",
+        "apply_and_save(",
+        "SetDisplayConfig",
+        "SetWindowPlacement",
+    ];
+    let test_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut ignored_count = 0;
+
+    for entry in std::fs::read_dir(test_dir).expect("tests directory must be readable") {
+        let path = entry.expect("test entry must be readable").path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs")
+            || path.file_name().and_then(|name| name.to_str()) == Some("release_contract_test.rs")
+        {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("Rust test source must be readable");
+        for (name, body) in ignored_test_bodies(&source) {
+            ignored_count += 1;
+            for forbidden in FORBIDDEN {
+                assert!(
+                    !body.contains(forbidden),
+                    "ignored test {}::{name} reaches forbidden live mutation entry point {forbidden}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        ignored_count, 11,
+        "the complete ignored-test set was audited"
     );
 }

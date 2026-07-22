@@ -83,9 +83,10 @@ Restoring a layout that already matches is a no-op.
 
 Monitor matching uses EDID identity rather than GPU source or connector IDs, so moving the same
 physical monitors between ports or docks is supported when their EDID data remains available.
-Displays with missing or indistinguishable identity are treated as ambiguous instead of guessed.
-Only connected, non-overlapping **extended desktop** layouts are supported; cloned/mirrored displays
-are not captured as restorable profiles.
+A missing or unreadable EDID makes capture or restore availability unavailable with an error.
+Multiple monitors with valid but indistinguishable identities are reported as ambiguous instead of
+guessed. Both cases fail closed. Only connected, non-overlapping **extended desktop** layouts are
+supported; cloned/mirrored displays are not captured as restorable profiles.
 
 Window restore is open-window-only. Polterdesk never launches applications or reopens windows that
 have been closed. It excludes hidden, cloaked, tool, owned, shell/system, and unidentified-process

@@ -7,7 +7,8 @@ use polterdesk::layout::display::{
     PathIdentity, RollbackTopology, SynthesizedPath,
 };
 use polterdesk::layout::{
-    DisplayEntry, DisplaySnapshot, MonitorFingerprint, Rect, TopologyOutcome,
+    match_monitors, validate_extended_layout, DisplayEntry, DisplaySnapshot, MonitorFingerprint,
+    Rect, TopologyOutcome,
 };
 use std::collections::VecDeque;
 use windows::Win32::Devices::Display::{
@@ -527,6 +528,19 @@ impl DisplayConfigIo for FakeConfigIo {
 }
 
 #[test]
+fn display_restore_exact_noop_does_not_validate_or_apply() {
+    let saved = DisplaySnapshot {
+        entries: vec![entry("A", 0, true)],
+    };
+    let mut io = restore_io(&saved, saved.clone());
+
+    let report = restore_display_topology(&mut io, &saved);
+
+    assert_eq!(report.topology, TopologyOutcome::AlreadyMatching);
+    assert_eq!(io.events, ["capture_rollback"]);
+}
+
+#[test]
 fn display_restore_validates_applies_verifies_then_rolls_back_on_mismatch() {
     let saved = DisplaySnapshot {
         entries: vec![entry("A", 0, true)],
@@ -795,23 +809,29 @@ fn display_restore_successfully_verifies_defaulted_fields() {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "requires an interactive Windows desktop and may validate display configuration"]
-fn live_windows_display_capture_returns_extended_snapshot() {
+#[ignore = "read-only capture; requires an interactive Windows desktop"]
+fn live_windows_display_capture_returns_valid_extended_snapshot() {
     use polterdesk::layout::display::{DisplayBackend, WindowsDisplayBackend};
 
     let mut backend = WindowsDisplayBackend::new();
     let capture = backend.capture(false).unwrap();
     assert!(!capture.snapshot.entries.is_empty());
+    validate_extended_layout(&capture.snapshot.entries).unwrap();
 }
 
 #[cfg(windows)]
 #[test]
-#[ignore = "requires an interactive Windows desktop; validates a no-op restore"]
-fn live_windows_noop_restore_is_already_matching() {
+#[ignore = "read-only identity precondition; requires an interactive Windows desktop"]
+fn live_windows_display_capture_has_unambiguous_monitor_identities() {
     use polterdesk::layout::display::{DisplayBackend, WindowsDisplayBackend};
 
     let mut backend = WindowsDisplayBackend::new();
     let capture = backend.capture(false).unwrap();
-    let report = backend.restore(&capture.snapshot, false);
-    assert_eq!(report.topology, TopologyOutcome::AlreadyMatching);
+    let fingerprints: Vec<_> = capture
+        .snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.monitor.clone())
+        .collect();
+    match_monitors(&fingerprints, &fingerprints).unwrap();
 }
