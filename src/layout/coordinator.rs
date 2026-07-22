@@ -1,0 +1,246 @@
+//! Pure timing and safety policy for automatic display-layout restoration.
+
+use super::display::canonical_layout_matches;
+use super::matching::{match_monitors, MonitorMatchError};
+use super::{DisplayEntry, DisplaySnapshot, MonitorFingerprint};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::time::Duration;
+
+pub const AUTO_RESTORE_DEBOUNCE: Duration = Duration::from_millis(1500);
+pub const TOPOLOGY_STABLE_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedTopology {
+    pub hash: String,
+    pub snapshot: DisplaySnapshot,
+    pub connected_monitors: Vec<MonitorFingerprint>,
+}
+
+impl ObservedTopology {
+    pub fn from_snapshot(snapshot: DisplaySnapshot) -> Self {
+        let connected_monitors = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.monitor.clone())
+            .collect();
+        Self::from_snapshot_and_monitors(snapshot, connected_monitors)
+    }
+
+    pub fn from_snapshot_and_monitors(
+        snapshot: DisplaySnapshot,
+        connected_monitors: Vec<MonitorFingerprint>,
+    ) -> Self {
+        Self {
+            hash: observed_topology_hash(&snapshot, &connected_monitors),
+            snapshot,
+            connected_monitors,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopologyObservation {
+    NotDue,
+    FirstReadRecorded,
+    Unstable,
+    Stable(ObservedTopology),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoRestoreDecision {
+    Restore,
+    WaitingForMonitors { missing: usize },
+    ExtraMonitors { extra: usize },
+    AmbiguousMonitors,
+    AlreadyMatching,
+    AlreadyAttempted,
+    SuppressedSelfEvent,
+}
+
+#[derive(Debug, Default)]
+pub struct AutoRestoreCoordinator {
+    next_deadline: Option<Duration>,
+    first_read: Option<ObservedTopology>,
+    observed_hash: Option<String>,
+    attempted_observed_hash: bool,
+    suppressed_snapshot: Option<DisplaySnapshot>,
+}
+
+impl AutoRestoreCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn topology_changed(&mut self, now: Duration) {
+        self.first_read = None;
+        self.next_deadline = Some(now.saturating_add(AUTO_RESTORE_DEBOUNCE));
+    }
+
+    pub fn next_deadline(&self) -> Option<Duration> {
+        self.next_deadline
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.first_read = None;
+        self.next_deadline = None;
+    }
+
+    pub fn profile_changed(&mut self) {
+        self.observed_hash = None;
+        self.attempted_observed_hash = false;
+        self.suppressed_snapshot = None;
+    }
+
+    pub fn record_read(
+        &mut self,
+        now: Duration,
+        snapshot: DisplaySnapshot,
+        connected_monitors: Vec<MonitorFingerprint>,
+    ) -> TopologyObservation {
+        if self.next_deadline.is_none_or(|deadline| now < deadline) {
+            return TopologyObservation::NotDue;
+        }
+
+        let observed = ObservedTopology::from_snapshot_and_monitors(snapshot, connected_monitors);
+        let Some(first) = self.first_read.take() else {
+            self.first_read = Some(observed);
+            self.next_deadline = Some(now.saturating_add(TOPOLOGY_STABLE_INTERVAL));
+            return TopologyObservation::FirstReadRecorded;
+        };
+
+        if first.hash != observed.hash {
+            self.first_read = Some(observed);
+            self.next_deadline = Some(now.saturating_add(TOPOLOGY_STABLE_INTERVAL));
+            return TopologyObservation::Unstable;
+        }
+
+        self.next_deadline = None;
+        TopologyObservation::Stable(observed)
+    }
+
+    pub fn suppress_next(&mut self, expected: DisplaySnapshot) {
+        self.suppressed_snapshot = Some(expected);
+    }
+
+    pub fn evaluate(
+        &mut self,
+        observed: &ObservedTopology,
+        saved: &DisplaySnapshot,
+    ) -> AutoRestoreDecision {
+        if self.observed_hash.as_deref() != Some(&observed.hash) {
+            self.observed_hash = Some(observed.hash.clone());
+            self.attempted_observed_hash = false;
+        }
+
+        if let Some(expected) = self.suppressed_snapshot.take() {
+            if canonical_layout_matches(&expected, &observed.snapshot) {
+                return AutoRestoreDecision::SuppressedSelfEvent;
+            }
+        }
+
+        let saved_monitors: Vec<_> = saved
+            .entries
+            .iter()
+            .map(|entry| entry.monitor.clone())
+            .collect();
+        match match_monitors(&saved_monitors, &observed.connected_monitors) {
+            Ok(_) => {}
+            Err(MonitorMatchError::Missing { saved_indices }) => {
+                return AutoRestoreDecision::WaitingForMonitors {
+                    missing: saved_indices.len(),
+                };
+            }
+            Err(MonitorMatchError::Extra { current_indices }) => {
+                return AutoRestoreDecision::ExtraMonitors {
+                    extra: current_indices.len(),
+                };
+            }
+            Err(MonitorMatchError::Ambiguous { .. }) => {
+                return AutoRestoreDecision::AmbiguousMonitors;
+            }
+        }
+
+        if canonical_layout_matches(saved, &observed.snapshot) {
+            return AutoRestoreDecision::AlreadyMatching;
+        }
+        if self.attempted_observed_hash {
+            return AutoRestoreDecision::AlreadyAttempted;
+        }
+
+        self.attempted_observed_hash = true;
+        AutoRestoreDecision::Restore
+    }
+}
+
+fn observed_topology_hash(
+    snapshot: &DisplaySnapshot,
+    connected_monitors: &[MonitorFingerprint],
+) -> String {
+    let mut monitors = connected_monitors.iter().collect::<Vec<_>>();
+    monitors.sort_by(|left, right| compare_fingerprints(left, right));
+
+    let mut digest = Sha256::new();
+    digest.update(topology_hash(snapshot).as_bytes());
+    for monitor in monitors {
+        hash_fingerprint(&mut digest, monitor);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+pub fn topology_hash(snapshot: &DisplaySnapshot) -> String {
+    let mut entries: Vec<_> = snapshot.entries.iter().collect();
+    entries.sort_by(|left, right| compare_entries(left, right));
+
+    let mut digest = Sha256::new();
+    for entry in entries {
+        hash_fingerprint(&mut digest, &entry.monitor);
+        for value in [
+            i64::from(entry.bounds.x),
+            i64::from(entry.bounds.y),
+            i64::from(entry.bounds.width),
+            i64::from(entry.bounds.height),
+            i64::from(entry.mode_width),
+            i64::from(entry.mode_height),
+            i64::from(entry.orientation),
+            i64::from(entry.refresh_rate_millihz),
+            i64::from(entry.scaling),
+        ] {
+            digest.update(value.to_le_bytes());
+        }
+        digest.update([u8::from(entry.is_primary)]);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn compare_entries(left: &DisplayEntry, right: &DisplayEntry) -> Ordering {
+    compare_fingerprints(&left.monitor, &right.monitor)
+        .then_with(|| left.bounds.x.cmp(&right.bounds.x))
+        .then_with(|| left.bounds.y.cmp(&right.bounds.y))
+        .then_with(|| left.bounds.width.cmp(&right.bounds.width))
+        .then_with(|| left.bounds.height.cmp(&right.bounds.height))
+}
+
+fn compare_fingerprints(left: &MonitorFingerprint, right: &MonitorFingerprint) -> Ordering {
+    left.edid_manufacturer
+        .cmp(&right.edid_manufacturer)
+        .then_with(|| left.edid_product.cmp(&right.edid_product))
+        .then_with(|| left.edid_serial_text.cmp(&right.edid_serial_text))
+        .then_with(|| left.edid_serial_number.cmp(&right.edid_serial_number))
+        .then_with(|| left.edid_hash.cmp(&right.edid_hash))
+        .then_with(|| left.friendly_name.cmp(&right.friendly_name))
+}
+
+fn hash_fingerprint(digest: &mut Sha256, fingerprint: &MonitorFingerprint) {
+    for text in [
+        &fingerprint.edid_manufacturer,
+        &fingerprint.edid_serial_text,
+        &fingerprint.edid_hash,
+        &fingerprint.friendly_name,
+    ] {
+        digest.update((text.len() as u64).to_le_bytes());
+        digest.update(text.as_bytes());
+    }
+    digest.update(fingerprint.edid_product.to_le_bytes());
+    digest.update(fingerprint.edid_serial_number.to_le_bytes());
+}

@@ -9,6 +9,7 @@ mod ui;
 mod winapi_thread;
 
 use app_state::{AppEvent, AppState};
+use polterdesk::layout;
 use settings::Settings;
 use std::sync::mpsc;
 use windows::core::w;
@@ -39,6 +40,25 @@ fn main() {
     // Channel for WinAPI thread -> GPUI thread communication
     let (gpui_tx, gpui_rx) = mpsc::channel::<AppEvent>();
 
+    let layout_service =
+        layout::LayoutProfileStore::default_user_path_or_error().and_then(|store_path| {
+            let layout_events = gpui_tx.clone();
+            layout::service::spawn_windows_layout_worker(
+                store_path,
+                settings.experimental_dpi_restore,
+                move |event| {
+                    let _ = layout_events.send(AppEvent::from(event));
+                },
+            )
+        });
+    let mut layout_service = match layout_service {
+        Ok(service) => Some(service),
+        Err(error) => {
+            eprintln!("Failed to start layout worker: {error}");
+            None
+        }
+    };
+
     let state = AppState::new(settings.clone(), gpui_tx);
     {
         let mut guard = state.lock().unwrap();
@@ -46,6 +66,9 @@ fn main() {
         guard.taskbar_hidden = initial.taskbar_hidden;
         guard.taskbar_original_state = initial.taskbar_original_state;
         guard.listview_hwnd = listview_hwnd;
+        guard.layout_tx = layout_service
+            .as_ref()
+            .map(layout::service::LayoutServiceHandle::command_sender);
     }
 
     // Spawn the WinAPI background thread (hotkey, tray, mouse hook).
@@ -124,6 +147,11 @@ fn main() {
                                 }
                                 app_state::restore_taskbar_for_exit(&mut guard);
                             }
+                            if let Some(service) = layout_service.take() {
+                                if let Err(error) = service.shutdown_and_join() {
+                                    eprintln!("Failed to stop layout worker: {error}");
+                                }
+                            }
                             let _ = cx.update(|cx| {
                                 cx.quit();
                             });
@@ -146,6 +174,7 @@ fn main() {
                         AppEvent::NativeToggleDetected
                         | AppEvent::ToggleTriggered
                         | AppEvent::TaskbarToggleTriggered => {}
+                        AppEvent::Layout(_event) => {}
                     }
                 }
             }

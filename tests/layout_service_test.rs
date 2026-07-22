@@ -1,0 +1,844 @@
+use polterdesk::layout::display::{DisplayBackend, DisplayCapture, DisplayError};
+use polterdesk::layout::service::{
+    spawn_layout_worker, Clock, LayoutCommand, LayoutEvent, LayoutOperation,
+    LayoutOperationSuccess, LayoutWorker,
+};
+use polterdesk::layout::windows::{WindowBackend, WindowError};
+use polterdesk::layout::{
+    DisplayEntry, DisplaySnapshot, DpiOutcome, LayoutProfile, LayoutProfileStore,
+    MonitorFingerprint, ProfileScope, Rect, RestoreReport, TopologyOutcome, WindowGeometry,
+    WindowIdentity, WindowSnapshot,
+};
+use polterdesk::{
+    app_state::{AppEvent, AppState},
+    settings::Settings,
+};
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::ThreadId;
+use std::time::Duration;
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+struct TempStore {
+    root: PathBuf,
+    path: PathBuf,
+}
+
+impl TempStore {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "polterdesk-layout-worker-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).expect("create test store directory");
+        let path = root.join("display-layouts.json");
+        Self { root, path }
+    }
+}
+
+impl Drop for TempStore {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Default)]
+struct FakeDisplayState {
+    calls: Vec<String>,
+    call_threads: Vec<ThreadId>,
+    captures: VecDeque<Result<DisplayCapture, DisplayError>>,
+    current_monitors: VecDeque<Result<Vec<MonitorFingerprint>, DisplayError>>,
+    restores: VecDeque<RestoreReport>,
+}
+
+#[derive(Clone, Default)]
+struct FakeDisplay(Arc<Mutex<FakeDisplayState>>);
+
+impl DisplayBackend for FakeDisplay {
+    fn capture(&mut self, experimental_dpi: bool) -> Result<DisplayCapture, DisplayError> {
+        let mut state = self.0.lock().expect("fake display state");
+        state
+            .calls
+            .push(format!("display.capture:{experimental_dpi}"));
+        state.call_threads.push(std::thread::current().id());
+        state
+            .captures
+            .pop_front()
+            .unwrap_or_else(|| Err(DisplayError::Platform("unexpected capture".into())))
+    }
+
+    fn current_monitors(&mut self) -> Result<Vec<MonitorFingerprint>, DisplayError> {
+        let mut state = self.0.lock().expect("fake display state");
+        state.calls.push("display.current_monitors".into());
+        state.call_threads.push(std::thread::current().id());
+        state.current_monitors.pop_front().unwrap_or_else(|| {
+            Err(DisplayError::Platform(
+                "unexpected current monitor query".into(),
+            ))
+        })
+    }
+
+    fn restore(&mut self, _saved: &DisplaySnapshot, experimental_dpi: bool) -> RestoreReport {
+        let mut state = self.0.lock().expect("fake display state");
+        state
+            .calls
+            .push(format!("display.restore:{experimental_dpi}"));
+        state.call_threads.push(std::thread::current().id());
+        state.restores.pop_front().unwrap_or_else(|| RestoreReport {
+            topology: TopologyOutcome::Failed("unexpected restore".into()),
+            ..RestoreReport::default()
+        })
+    }
+}
+
+#[derive(Default)]
+struct FakeWindowState {
+    calls: Vec<String>,
+    captures: VecDeque<Result<Vec<WindowSnapshot>, WindowError>>,
+    restores: VecDeque<RestoreReport>,
+}
+
+#[derive(Clone, Default)]
+struct FakeWindow(Arc<Mutex<FakeWindowState>>);
+
+impl WindowBackend for FakeWindow {
+    fn capture(&mut self) -> Result<Vec<WindowSnapshot>, WindowError> {
+        let mut state = self.0.lock().expect("fake window state");
+        state.calls.push("window.capture".into());
+        state
+            .captures
+            .pop_front()
+            .unwrap_or_else(|| Err(WindowError::Platform("unexpected capture".into())))
+    }
+
+    fn restore(&mut self, _saved: &[WindowSnapshot]) -> RestoreReport {
+        let mut state = self.0.lock().expect("fake window state");
+        state.calls.push("window.restore".into());
+        state.restores.pop_front().unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Default)]
+struct ManualClock {
+    now_millis: Arc<AtomicU64>,
+    sleeps: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl ManualClock {
+    fn advance(&self, duration: Duration) {
+        self.now_millis.fetch_add(
+            u64::try_from(duration.as_millis()).expect("test duration fits u64"),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+impl Clock for ManualClock {
+    fn monotonic(&self) -> Duration {
+        Duration::from_millis(self.now_millis.load(Ordering::SeqCst))
+    }
+
+    fn unix_millis(&self) -> u64 {
+        1_700_000_000_000 + self.now_millis.load(Ordering::SeqCst)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().expect("sleep log").push(duration);
+        self.advance(duration);
+    }
+}
+
+fn monitor(serial: &str) -> MonitorFingerprint {
+    MonitorFingerprint {
+        edid_manufacturer: "DEL".into(),
+        edid_product: 1,
+        edid_serial_text: serial.into(),
+        edid_serial_number: 0,
+        edid_hash: format!("hash-{serial}"),
+        friendly_name: format!("Monitor {serial}"),
+    }
+}
+
+fn entry(serial: &str, x: i32, primary: bool) -> DisplayEntry {
+    DisplayEntry {
+        monitor: monitor(serial),
+        capture_source_key: None,
+        bounds: Rect {
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        is_primary: primary,
+        mode_width: 1920,
+        mode_height: 1080,
+        orientation: 1,
+        refresh_rate_millihz: 60_000,
+        scaling: 1,
+        dpi_relative_step: None,
+    }
+}
+
+fn topology(entries: Vec<DisplayEntry>) -> DisplaySnapshot {
+    DisplaySnapshot { entries }
+}
+
+fn window(serial: &str) -> WindowSnapshot {
+    WindowSnapshot {
+        identity: WindowIdentity {
+            executable_path: r"C:\Apps\editor.exe".into(),
+            class_name: "Editor".into(),
+            title: "notes".into(),
+            ..WindowIdentity::default()
+        },
+        geometry: WindowGeometry {
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+            show_state: 1,
+            dpi: 96,
+        },
+        monitor: monitor(serial),
+    }
+}
+
+fn profile(id: &str, scope: ProfileScope, displays: DisplaySnapshot) -> LayoutProfile {
+    LayoutProfile {
+        id: id.into(),
+        name: format!("Profile {id}"),
+        scope,
+        captured_at: 1,
+        display_snapshot: scope.includes_displays().then_some(displays),
+        window_snapshots: if scope.includes_windows() {
+            vec![window("A")]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn successful_display_restore() -> RestoreReport {
+    RestoreReport {
+        topology: TopologyOutcome::Applied,
+        dpi: DpiOutcome::Applied,
+        ..RestoreReport::default()
+    }
+}
+
+fn event_log() -> (
+    Arc<Mutex<Vec<LayoutEvent>>>,
+    impl Fn(LayoutEvent) + Send + 'static,
+) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let output = events.clone();
+    (events, move |event| {
+        output.lock().expect("events").push(event)
+    })
+}
+
+#[test]
+fn layout_service_create_and_update_capture_only_the_profile_scope() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let clock = ManualClock::default();
+    let (events, emit) = event_log();
+    let display_snapshot = topology(vec![entry("A", 0, true)]);
+
+    display
+        .0
+        .lock()
+        .unwrap()
+        .captures
+        .push_back(Ok(DisplayCapture {
+            snapshot: display_snapshot.clone(),
+            warnings: vec!["DPI unavailable".into()],
+        }));
+    windows
+        .0
+        .lock()
+        .unwrap()
+        .captures
+        .push_back(Ok(vec![window("A")]));
+
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "windows",
+        ProfileScope::WindowsOnly,
+        display_snapshot,
+    ));
+    store.save_to(&temp.path).unwrap();
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        windows.clone(),
+        clock,
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::CreateProfile {
+        name: "Displays".into(),
+        scope: ProfileScope::DisplaysOnly,
+        experimental_dpi: true,
+    });
+    worker.handle_command(LayoutCommand::UpdateProfile {
+        profile_id: "windows".into(),
+        experimental_dpi: true,
+    });
+
+    assert_eq!(
+        display.0.lock().unwrap().calls,
+        vec!["display.capture:true"]
+    );
+    assert_eq!(windows.0.lock().unwrap().calls, vec!["window.capture"]);
+    let saved = LayoutProfileStore::load_from(&temp.path).unwrap();
+    let displays = saved
+        .profiles
+        .iter()
+        .find(|candidate| candidate.name == "Displays")
+        .unwrap();
+    assert!(displays.display_snapshot.is_some());
+    assert!(displays.window_snapshots.is_empty());
+    let windows_only = saved
+        .profiles
+        .iter()
+        .find(|candidate| candidate.id == "windows")
+        .unwrap();
+    assert!(windows_only.display_snapshot.is_none());
+    assert_eq!(windows_only.window_snapshots.len(), 1);
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            result: Ok(LayoutOperationSuccess::ProfileCreated { warnings, .. }),
+            ..
+        } if warnings == &["DPI unavailable"]
+    )));
+}
+
+#[test]
+fn layout_service_rejects_arming_window_only_and_survives_command_errors() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "windows",
+        ProfileScope::WindowsOnly,
+        topology(vec![entry("A", 0, true)]),
+    ));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display,
+        windows,
+        ManualClock::default(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::ArmProfile {
+        profile_id: Some("windows".into()),
+    });
+    worker.handle_command(LayoutCommand::DeleteProfile {
+        profile_id: "missing".into(),
+    });
+    worker.handle_command(LayoutCommand::RefreshProfiles);
+
+    let events = events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::ArmProfile { .. },
+            result: Err(failure),
+        } if failure.message.contains("window-only")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::DeleteProfile { .. },
+            result: Err(failure),
+        } if failure.message.contains("not found")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::RefreshProfiles,
+            result: Ok(LayoutOperationSuccess::ProfilesRefreshed),
+        }
+    )));
+}
+
+#[test]
+fn layout_service_manual_restore_requires_exact_set_and_settles_before_windows() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let clock = ManualClock::default();
+    let (events, emit) = event_log();
+    let saved = topology(vec![entry("A", 0, true)]);
+
+    {
+        let mut state = display.0.lock().unwrap();
+        state.current_monitors.push_back(Ok(vec![monitor("A")]));
+        state.restores.push_back(successful_display_restore());
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+    }
+    windows.0.lock().unwrap().restores.push_back(RestoreReport {
+        restored_windows: 1,
+        warnings: vec!["one elevated window skipped".into()],
+        ..RestoreReport::default()
+    });
+    let mut store = LayoutProfileStore::default();
+    store
+        .profiles
+        .push(profile("combined", ProfileScope::DisplaysAndWindows, saved));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        windows.clone(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::RestoreProfile {
+        profile_id: "combined".into(),
+        experimental_dpi: true,
+    });
+
+    assert_eq!(
+        display.0.lock().unwrap().calls,
+        vec![
+            "display.current_monitors",
+            "display.restore:true",
+            "display.capture:false",
+            "display.capture:false",
+        ]
+    );
+    assert_eq!(windows.0.lock().unwrap().calls, vec!["window.restore"]);
+    assert_eq!(
+        *clock.sleeps.lock().unwrap(),
+        vec![Duration::from_millis(500)]
+    );
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            result: Ok(LayoutOperationSuccess::RestoreCompleted { report }),
+            ..
+        } if report.topology == TopologyOutcome::Applied
+            && report.dpi == DpiOutcome::Applied
+            && report.restored_windows == 1
+            && report.warnings == ["one elevated window skipped"]
+    )));
+}
+
+#[test]
+fn layout_service_manual_missing_or_extra_monitors_is_a_safe_non_apply_report() {
+    for current in [
+        vec![monitor("A")],
+        vec![monitor("A"), monitor("B"), monitor("C")],
+    ] {
+        let temp = TempStore::new();
+        let display = FakeDisplay::default();
+        let windows = FakeWindow::default();
+        let (events, emit) = event_log();
+        let saved = topology(vec![entry("A", 0, true), entry("B", 1920, false)]);
+        display
+            .0
+            .lock()
+            .unwrap()
+            .current_monitors
+            .push_back(Ok(current));
+        let mut store = LayoutProfileStore::default();
+        store
+            .profiles
+            .push(profile("display", ProfileScope::DisplaysOnly, saved));
+        let mut worker = LayoutWorker::new(
+            store,
+            temp.path.clone(),
+            display.clone(),
+            windows.clone(),
+            ManualClock::default(),
+            emit,
+        );
+
+        worker.handle_command(LayoutCommand::RestoreProfile {
+            profile_id: "display".into(),
+            experimental_dpi: false,
+        });
+
+        assert_eq!(
+            display.0.lock().unwrap().calls,
+            vec!["display.current_monitors"]
+        );
+        assert!(windows.0.lock().unwrap().calls.is_empty());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::RestoreCompleted { report }),
+                ..
+            } if matches!(report.topology, TopologyOutcome::Skipped(_))
+        )));
+    }
+}
+
+#[test]
+fn layout_service_auto_restore_uses_fake_clock_debounce_stability_and_self_suppression() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let clock = ManualClock::default();
+    let (events, emit) = event_log();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            // Reads caused by the expected self-generated display event.
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..5).map(|_| Ok(vec![monitor("A")])));
+        state.restores.push_back(successful_display_restore());
+    }
+    let mut store = LayoutProfileStore::default();
+    store.armed_profile_id = Some("armed".into());
+    store
+        .profiles
+        .push(profile("armed", ProfileScope::DisplaysOnly, saved));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        windows,
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    worker.poll_automatic();
+    assert!(display.0.lock().unwrap().calls.is_empty());
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(499));
+    worker.poll_automatic();
+    assert_eq!(
+        display.0.lock().unwrap().calls,
+        vec!["display.capture:false", "display.current_monitors"]
+    );
+    clock.advance(Duration::from_millis(1));
+    worker.poll_automatic();
+    assert_eq!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("display.restore"))
+            .count(),
+        1
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+    worker.poll_automatic();
+    assert_eq!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("display.restore"))
+            .count(),
+        1
+    );
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::RestoreProfile { automatic: true, .. },
+            result: Ok(LayoutOperationSuccess::NoChange { reason }),
+        } if reason.contains("self-generated")
+    )));
+}
+
+#[test]
+fn layout_service_capture_errors_are_structured_and_the_worker_keeps_serving() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let (events, emit) = event_log();
+    display
+        .0
+        .lock()
+        .unwrap()
+        .captures
+        .push_back(Err(DisplayError::Platform("CCD unavailable".into())));
+    let mut worker = LayoutWorker::new(
+        LayoutProfileStore::default(),
+        temp.path.clone(),
+        display,
+        FakeWindow::default(),
+        ManualClock::default(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::CreateProfile {
+        name: "Broken".into(),
+        scope: ProfileScope::DisplaysOnly,
+        experimental_dpi: false,
+    });
+    worker.handle_command(LayoutCommand::RefreshProfiles);
+
+    let events = events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::CreateProfile,
+            result: Err(failure),
+        } if failure.message.contains("CCD unavailable")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::RefreshProfiles,
+            result: Ok(LayoutOperationSuccess::ProfilesRefreshed),
+        }
+    )));
+}
+
+#[test]
+fn layout_service_unavailable_store_rejects_mutations_without_touching_backends() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let (events, emit) = event_log();
+    let original = br#"{"schema_version":999,"profiles":[]}"#;
+    fs::write(&temp.path, original).unwrap();
+    let mut worker = LayoutWorker::new(
+        LayoutProfileStore::default(),
+        temp.path.clone(),
+        display.clone(),
+        windows.clone(),
+        ManualClock::default(),
+        emit,
+    )
+    .with_unavailable_persistence("unsupported layout store schema version 999");
+
+    worker.handle_command(LayoutCommand::CreateProfile {
+        name: "Must not overwrite".into(),
+        scope: ProfileScope::DisplaysAndWindows,
+        experimental_dpi: true,
+    });
+    worker.handle_command(LayoutCommand::RefreshProfiles);
+
+    assert_eq!(fs::read(&temp.path).unwrap(), original);
+    assert!(display.0.lock().unwrap().calls.is_empty());
+    assert!(windows.0.lock().unwrap().calls.is_empty());
+    let events = events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::CreateProfile,
+            result: Err(failure),
+        } if failure.message.contains("left unchanged")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LayoutEvent::OperationFinished {
+            operation: LayoutOperation::RefreshProfiles,
+            result: Ok(LayoutOperationSuccess::ProfilesRefreshed),
+        }
+    )));
+}
+
+#[test]
+fn layout_service_noop_arm_does_not_bypass_once_per_topology_attempt() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = ManualClock::default();
+    let (_events, emit) = event_log();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..5).map(|_| Ok(vec![monitor("A")])));
+        state.restores.extend([
+            RestoreReport {
+                topology: TopologyOutcome::Failed("driver rejected apply".into()),
+                ..RestoreReport::default()
+            },
+            successful_display_restore(),
+        ]);
+    }
+    let mut store = LayoutProfileStore::default();
+    store.armed_profile_id = Some("armed".into());
+    store
+        .profiles
+        .push(profile("armed", ProfileScope::DisplaysOnly, saved));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        clock.clone(),
+        emit,
+    );
+
+    for cycle in 0..2 {
+        worker.handle_command(LayoutCommand::TopologyChanged);
+        clock.advance(Duration::from_millis(1500));
+        worker.poll_automatic();
+        clock.advance(Duration::from_millis(500));
+        worker.poll_automatic();
+        if cycle == 0 {
+            worker.handle_command(LayoutCommand::ArmProfile {
+                profile_id: Some("armed".into()),
+            });
+        }
+    }
+
+    assert_eq!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("display.restore"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn layout_service_spawned_worker_is_the_backend_owner_and_shuts_down_cleanly() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    display
+        .0
+        .lock()
+        .unwrap()
+        .captures
+        .push_back(Ok(DisplayCapture {
+            snapshot: topology(vec![entry("A", 0, true)]),
+            warnings: Vec::new(),
+        }));
+    let (event_tx, event_rx) = mpsc::channel();
+    let worker = LayoutWorker::new(
+        LayoutProfileStore::default(),
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        ManualClock::default(),
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+    );
+    let caller_thread = std::thread::current().id();
+    let service = spawn_layout_worker(worker).expect("spawn layout worker");
+
+    service
+        .send(LayoutCommand::CreateProfile {
+            name: "Threaded".into(),
+            scope: ProfileScope::DisplaysOnly,
+            experimental_dpi: false,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            event_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::CreateProfile,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    service.shutdown_and_join().expect("shutdown layout worker");
+
+    let backend_threads = &display.0.lock().unwrap().call_threads;
+    assert!(!backend_threads.is_empty());
+    assert!(backend_threads
+        .iter()
+        .all(|thread| *thread != caller_thread));
+}
+
+#[test]
+fn layout_service_events_cross_app_event_boundary_and_state_holds_only_a_sender() {
+    let layout_event = LayoutEvent::OperationStarted {
+        operation: LayoutOperation::RefreshProfiles,
+    };
+    let app_event = AppEvent::from(layout_event.clone());
+    assert!(matches!(
+        app_event,
+        AppEvent::Layout(received) if received == layout_event
+    ));
+
+    let (gpui_tx, _gpui_rx) = mpsc::channel();
+    let state = AppState::new(Settings::default(), gpui_tx);
+    assert!(state.lock().unwrap().layout_tx.is_none());
+}

@@ -1,8 +1,10 @@
 mod boot_test;
 mod display_layout_test;
 mod dpi_layout_test;
+mod layout_coordinator_test;
 mod layout_matching_test;
 mod layout_model_test;
+mod layout_service_test;
 mod layout_store_test;
 mod positions_test;
 mod settings_test;

@@ -1,0 +1,897 @@
+//! Dedicated layout-profile worker and command/event protocol.
+
+use super::coordinator::{
+    AutoRestoreCoordinator, AutoRestoreDecision, TopologyObservation, TOPOLOGY_STABLE_INTERVAL,
+};
+use super::display::{canonical_layout_matches, DisplayBackend, WindowsDisplayBackend};
+use super::matching::{match_monitors, MonitorMatchError};
+use super::windows::{WindowBackend, WindowsWindowBackend};
+use super::{
+    DisplaySnapshot, LayoutProfile, LayoutProfileStore, ProfileScope, ProfileSummary,
+    RestoreReport, TopologyOutcome,
+};
+use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutCommand {
+    CreateProfile {
+        name: String,
+        scope: ProfileScope,
+        experimental_dpi: bool,
+    },
+    UpdateProfile {
+        profile_id: String,
+        experimental_dpi: bool,
+    },
+    RestoreProfile {
+        profile_id: String,
+        experimental_dpi: bool,
+    },
+    DeleteProfile {
+        profile_id: String,
+    },
+    ArmProfile {
+        profile_id: Option<String>,
+    },
+    TopologyChanged,
+    RefreshProfiles,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutOperation {
+    CreateProfile,
+    UpdateProfile { profile_id: String },
+    RestoreProfile { profile_id: String, automatic: bool },
+    DeleteProfile { profile_id: String },
+    ArmProfile { profile_id: Option<String> },
+    TopologyChanged,
+    RefreshProfiles,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutOperationFailure {
+    pub message: String,
+}
+
+impl LayoutOperationFailure {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutOperationSuccess {
+    ProfileCreated {
+        profile_id: String,
+        warnings: Vec<String>,
+    },
+    ProfileUpdated {
+        profile_id: String,
+        warnings: Vec<String>,
+    },
+    RestoreCompleted {
+        report: RestoreReport,
+    },
+    ProfileDeleted {
+        profile_id: String,
+    },
+    ArmChanged {
+        profile_id: Option<String>,
+    },
+    ProfilesRefreshed,
+    TopologyChangeQueued,
+    WaitingForMonitors {
+        missing: usize,
+    },
+    Skipped {
+        reason: String,
+    },
+    NoChange {
+        reason: String,
+    },
+    Shutdown,
+}
+
+pub type LayoutOperationResult = Result<LayoutOperationSuccess, LayoutOperationFailure>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutEvent {
+    ProfilesChanged {
+        profiles: Vec<ProfileSummary>,
+        armed_profile_id: Option<String>,
+    },
+    OperationStarted {
+        operation: LayoutOperation,
+    },
+    OperationFinished {
+        operation: LayoutOperation,
+        result: LayoutOperationResult,
+    },
+}
+
+pub trait Clock: Send + Sync + 'static {
+    fn monotonic(&self) -> Duration;
+    fn unix_millis(&self) -> u64;
+    fn sleep(&self, duration: Duration);
+}
+
+pub struct SystemClock {
+    started: Instant,
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Clock for SystemClock {
+    fn monotonic(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn unix_millis(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerControl {
+    Continue,
+    Shutdown,
+}
+
+pub struct LayoutWorker<D, W, C, E>
+where
+    D: DisplayBackend,
+    W: WindowBackend,
+    C: Clock,
+    E: Fn(LayoutEvent),
+{
+    store: LayoutProfileStore,
+    store_path: PathBuf,
+    display: D,
+    windows: W,
+    clock: C,
+    emit: E,
+    coordinator: AutoRestoreCoordinator,
+    automatic_experimental_dpi: bool,
+    next_profile_sequence: u64,
+    persistence_failure: Option<String>,
+}
+
+struct CapturedScope {
+    display_snapshot: Option<DisplaySnapshot>,
+    window_snapshots: Vec<super::WindowSnapshot>,
+    warnings: Vec<String>,
+}
+
+impl<D, W, C, E> LayoutWorker<D, W, C, E>
+where
+    D: DisplayBackend,
+    W: WindowBackend,
+    C: Clock,
+    E: Fn(LayoutEvent),
+{
+    pub fn new(
+        store: LayoutProfileStore,
+        store_path: PathBuf,
+        display: D,
+        windows: W,
+        clock: C,
+        emit: E,
+    ) -> Self {
+        Self {
+            store,
+            store_path,
+            display,
+            windows,
+            clock,
+            emit,
+            coordinator: AutoRestoreCoordinator::new(),
+            automatic_experimental_dpi: false,
+            next_profile_sequence: 0,
+            persistence_failure: None,
+        }
+    }
+
+    pub fn with_automatic_experimental_dpi(mut self, enabled: bool) -> Self {
+        self.automatic_experimental_dpi = enabled;
+        self
+    }
+
+    /// Keeps a worker operational for read-only/status commands while rejecting all mutations.
+    /// Used when the on-disk store could not be loaded safely (for example, a newer schema).
+    pub fn with_unavailable_persistence(mut self, failure: impl Into<String>) -> Self {
+        self.persistence_failure = Some(failure.into());
+        self
+    }
+
+    pub fn handle_command(&mut self, command: LayoutCommand) -> WorkerControl {
+        let operation = operation_for_command(&command, false);
+        self.emit(LayoutEvent::OperationStarted {
+            operation: operation.clone(),
+        });
+
+        let (result, control, profiles_changed) = match command {
+            LayoutCommand::CreateProfile {
+                name,
+                scope,
+                experimental_dpi,
+            } => (
+                self.create_profile(name, scope, experimental_dpi),
+                WorkerControl::Continue,
+                true,
+            ),
+            LayoutCommand::UpdateProfile {
+                profile_id,
+                experimental_dpi,
+            } => (
+                self.update_profile(&profile_id, experimental_dpi),
+                WorkerControl::Continue,
+                true,
+            ),
+            LayoutCommand::RestoreProfile {
+                profile_id,
+                experimental_dpi,
+            } => (
+                self.restore_profile_command(&profile_id, experimental_dpi, false),
+                WorkerControl::Continue,
+                false,
+            ),
+            LayoutCommand::DeleteProfile { profile_id } => (
+                self.delete_profile(&profile_id),
+                WorkerControl::Continue,
+                true,
+            ),
+            LayoutCommand::ArmProfile { profile_id } => {
+                (self.arm_profile(profile_id), WorkerControl::Continue, true)
+            }
+            LayoutCommand::TopologyChanged => {
+                self.coordinator.topology_changed(self.clock.monotonic());
+                (
+                    Ok(LayoutOperationSuccess::TopologyChangeQueued),
+                    WorkerControl::Continue,
+                    false,
+                )
+            }
+            LayoutCommand::RefreshProfiles => (
+                Ok(LayoutOperationSuccess::ProfilesRefreshed),
+                WorkerControl::Continue,
+                true,
+            ),
+            LayoutCommand::Shutdown => (
+                Ok(LayoutOperationSuccess::Shutdown),
+                WorkerControl::Shutdown,
+                false,
+            ),
+        };
+
+        if profiles_changed && result.is_ok() {
+            self.emit_profiles();
+        }
+        self.emit(LayoutEvent::OperationFinished { operation, result });
+        control
+    }
+
+    pub fn poll_automatic(&mut self) {
+        let now = self.clock.monotonic();
+        if self
+            .coordinator
+            .next_deadline()
+            .is_none_or(|deadline| now < deadline)
+        {
+            return;
+        }
+
+        let Some(profile_id) = self.store.armed_profile_id.clone() else {
+            self.coordinator.cancel_pending();
+            return;
+        };
+        let operation = LayoutOperation::RestoreProfile {
+            profile_id: profile_id.clone(),
+            automatic: true,
+        };
+        let capture = match self.display.capture(false) {
+            Ok(capture) => capture,
+            Err(error) => {
+                self.coordinator.cancel_pending();
+                self.emit(LayoutEvent::OperationStarted {
+                    operation: operation.clone(),
+                });
+                self.emit(LayoutEvent::OperationFinished {
+                    operation,
+                    result: Err(LayoutOperationFailure::new(format!(
+                        "automatic topology read failed: {error}"
+                    ))),
+                });
+                return;
+            }
+        };
+        let connected_monitors = match self.display.current_monitors() {
+            Ok(monitors) => monitors,
+            Err(error) => {
+                self.coordinator.cancel_pending();
+                self.emit(LayoutEvent::OperationStarted {
+                    operation: operation.clone(),
+                });
+                self.emit(LayoutEvent::OperationFinished {
+                    operation,
+                    result: Err(LayoutOperationFailure::new(format!(
+                        "automatic connected-monitor read failed: {error}"
+                    ))),
+                });
+                return;
+            }
+        };
+        let TopologyObservation::Stable(observed) =
+            self.coordinator
+                .record_read(now, capture.snapshot, connected_monitors)
+        else {
+            return;
+        };
+
+        self.emit(LayoutEvent::OperationStarted {
+            operation: operation.clone(),
+        });
+        let result = match self
+            .store
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+        {
+            None => Err(LayoutOperationFailure::new(format!(
+                "armed profile {profile_id} was not found"
+            ))),
+            Some(profile) if !profile.scope.includes_displays() => Err(
+                LayoutOperationFailure::new("window-only profiles cannot be armed"),
+            ),
+            Some(profile) => {
+                let Some(saved) = profile.display_snapshot.as_ref() else {
+                    self.emit(LayoutEvent::OperationFinished {
+                        operation,
+                        result: Err(LayoutOperationFailure::new(
+                            "armed display profile has no display snapshot",
+                        )),
+                    });
+                    return;
+                };
+                match self.coordinator.evaluate(&observed, saved) {
+                    AutoRestoreDecision::Restore => self.restore_profile_command(
+                        &profile.id,
+                        self.automatic_experimental_dpi,
+                        true,
+                    ),
+                    AutoRestoreDecision::WaitingForMonitors { missing } => {
+                        Ok(LayoutOperationSuccess::WaitingForMonitors { missing })
+                    }
+                    AutoRestoreDecision::ExtraMonitors { extra } => {
+                        Ok(LayoutOperationSuccess::Skipped {
+                            reason: format!(
+                                "automatic restore requires the exact monitor set; {extra} extra monitor(s) present"
+                            ),
+                        })
+                    }
+                    AutoRestoreDecision::AmbiguousMonitors => {
+                        Ok(LayoutOperationSuccess::Skipped {
+                            reason: "automatic restore monitor identity is ambiguous".into(),
+                        })
+                    }
+                    AutoRestoreDecision::AlreadyMatching => {
+                        Ok(LayoutOperationSuccess::NoChange {
+                            reason: "current topology already canonically matches the armed profile"
+                                .into(),
+                        })
+                    }
+                    AutoRestoreDecision::AlreadyAttempted => {
+                        Ok(LayoutOperationSuccess::NoChange {
+                            reason: "automatic restore was already attempted for this topology"
+                                .into(),
+                        })
+                    }
+                    AutoRestoreDecision::SuppressedSelfEvent => {
+                        Ok(LayoutOperationSuccess::NoChange {
+                            reason: "suppressed self-generated topology event".into(),
+                        })
+                    }
+                }
+            }
+        };
+        self.emit(LayoutEvent::OperationFinished { operation, result });
+    }
+
+    fn create_profile(
+        &mut self,
+        name: String,
+        scope: ProfileScope,
+        experimental_dpi: bool,
+    ) -> LayoutOperationResult {
+        self.require_persistence()?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LayoutOperationFailure::new("profile name cannot be empty"));
+        }
+        let CapturedScope {
+            display_snapshot,
+            window_snapshots,
+            warnings,
+        } = self.capture_scope(scope, experimental_dpi)?;
+        let profile_id = self.next_profile_id();
+        let profile = LayoutProfile {
+            id: profile_id.clone(),
+            name: name.to_string(),
+            scope,
+            captured_at: self.clock.unix_millis(),
+            display_snapshot,
+            window_snapshots,
+        };
+        let mut updated = self.store.clone();
+        updated.profiles.push(profile);
+        self.persist(updated)?;
+        Ok(LayoutOperationSuccess::ProfileCreated {
+            profile_id,
+            warnings,
+        })
+    }
+
+    fn update_profile(
+        &mut self,
+        profile_id: &str,
+        experimental_dpi: bool,
+    ) -> LayoutOperationResult {
+        self.require_persistence()?;
+        let Some(index) = self
+            .store
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Err(LayoutOperationFailure::new(format!(
+                "profile {profile_id} was not found"
+            )));
+        };
+        let scope = self.store.profiles[index].scope;
+        let CapturedScope {
+            display_snapshot,
+            window_snapshots,
+            warnings,
+        } = self.capture_scope(scope, experimental_dpi)?;
+        let mut updated = self.store.clone();
+        updated.profiles[index].captured_at = self.clock.unix_millis();
+        updated.profiles[index].display_snapshot = display_snapshot;
+        updated.profiles[index].window_snapshots = window_snapshots;
+        self.persist(updated)?;
+        if self.store.armed_profile_id.as_deref() == Some(profile_id) {
+            self.coordinator.profile_changed();
+        }
+        Ok(LayoutOperationSuccess::ProfileUpdated {
+            profile_id: profile_id.to_string(),
+            warnings,
+        })
+    }
+
+    fn delete_profile(&mut self, profile_id: &str) -> LayoutOperationResult {
+        self.require_persistence()?;
+        let Some(index) = self
+            .store
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Err(LayoutOperationFailure::new(format!(
+                "profile {profile_id} was not found"
+            )));
+        };
+        let was_armed = self.store.armed_profile_id.as_deref() == Some(profile_id);
+        let mut updated = self.store.clone();
+        updated.profiles.remove(index);
+        if was_armed {
+            updated.armed_profile_id = None;
+        }
+        self.persist(updated)?;
+        if was_armed {
+            self.coordinator.profile_changed();
+        }
+        Ok(LayoutOperationSuccess::ProfileDeleted {
+            profile_id: profile_id.to_string(),
+        })
+    }
+
+    fn arm_profile(&mut self, profile_id: Option<String>) -> LayoutOperationResult {
+        self.require_persistence()?;
+        if let Some(requested) = profile_id.as_deref() {
+            let Some(profile) = self
+                .store
+                .profiles
+                .iter()
+                .find(|profile| profile.id == requested)
+            else {
+                return Err(LayoutOperationFailure::new(format!(
+                    "profile {requested} was not found"
+                )));
+            };
+            if !profile.scope.includes_displays() {
+                return Err(LayoutOperationFailure::new(
+                    "window-only profiles cannot be armed",
+                ));
+            }
+        }
+        if self.store.armed_profile_id == profile_id {
+            return Ok(LayoutOperationSuccess::ArmChanged { profile_id });
+        }
+        let mut updated = self.store.clone();
+        updated.armed_profile_id = profile_id.clone();
+        self.persist(updated)?;
+        self.coordinator.profile_changed();
+        Ok(LayoutOperationSuccess::ArmChanged { profile_id })
+    }
+
+    fn capture_scope(
+        &mut self,
+        scope: ProfileScope,
+        experimental_dpi: bool,
+    ) -> Result<CapturedScope, LayoutOperationFailure> {
+        let (display_snapshot, warnings) = if scope.includes_displays() {
+            let capture = self.display.capture(experimental_dpi).map_err(|error| {
+                LayoutOperationFailure::new(format!("display capture failed: {error}"))
+            })?;
+            (Some(capture.snapshot), capture.warnings)
+        } else {
+            (None, Vec::new())
+        };
+        let window_snapshots = if scope.includes_windows() {
+            self.windows.capture().map_err(|error| {
+                LayoutOperationFailure::new(format!("window capture failed: {error}"))
+            })?
+        } else {
+            Vec::new()
+        };
+        Ok(CapturedScope {
+            display_snapshot,
+            window_snapshots,
+            warnings,
+        })
+    }
+
+    fn restore_profile_command(
+        &mut self,
+        profile_id: &str,
+        experimental_dpi: bool,
+        _automatic: bool,
+    ) -> LayoutOperationResult {
+        let Some(profile) = self
+            .store
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+        else {
+            return Err(LayoutOperationFailure::new(format!(
+                "profile {profile_id} was not found"
+            )));
+        };
+        Ok(LayoutOperationSuccess::RestoreCompleted {
+            report: self.restore_profile(&profile, experimental_dpi),
+        })
+    }
+
+    fn restore_profile(
+        &mut self,
+        profile: &LayoutProfile,
+        experimental_dpi: bool,
+    ) -> RestoreReport {
+        let mut report = RestoreReport::default();
+        if profile.scope.includes_displays() {
+            let Some(saved) = profile.display_snapshot.as_ref() else {
+                report.topology =
+                    TopologyOutcome::Failed("display profile has no display snapshot".into());
+                return report;
+            };
+            if let Err(outcome) = self.require_exact_monitor_set(saved) {
+                report.topology = outcome;
+                return report;
+            }
+
+            report = self.display.restore(saved, experimental_dpi);
+            if !matches!(
+                report.topology,
+                TopologyOutcome::Applied | TopologyOutcome::AlreadyMatching
+            ) {
+                return report;
+            }
+
+            if let Err(error) = self.verify_settled(saved, &mut report.warnings) {
+                report
+                    .warnings
+                    .push(format!("window restore skipped: {error}"));
+                return report;
+            }
+            if matches!(report.topology, TopologyOutcome::Applied) {
+                self.coordinator.suppress_next(saved.clone());
+            }
+        }
+
+        if profile.scope.includes_windows() {
+            merge_window_report(&mut report, self.windows.restore(&profile.window_snapshots));
+        }
+        report
+    }
+
+    fn require_exact_monitor_set(
+        &mut self,
+        saved: &DisplaySnapshot,
+    ) -> Result<(), TopologyOutcome> {
+        let current = self
+            .display
+            .current_monitors()
+            .map_err(|error| TopologyOutcome::Failed(format!("monitor query failed: {error}")))?;
+        let saved_fingerprints: Vec<_> = saved
+            .entries
+            .iter()
+            .map(|entry| entry.monitor.clone())
+            .collect();
+        match match_monitors(&saved_fingerprints, &current) {
+            Ok(_) => Ok(()),
+            Err(MonitorMatchError::Missing { saved_indices }) => Err(TopologyOutcome::Skipped(
+                format!("waiting for {} missing monitor(s)", saved_indices.len()),
+            )),
+            Err(MonitorMatchError::Extra { current_indices }) => {
+                Err(TopologyOutcome::Skipped(format!(
+                    "exact monitor set required; {} extra monitor(s) present",
+                    current_indices.len()
+                )))
+            }
+            Err(MonitorMatchError::Ambiguous { .. }) => Err(TopologyOutcome::Skipped(
+                "monitor identity is ambiguous".into(),
+            )),
+        }
+    }
+
+    fn verify_settled(
+        &mut self,
+        saved: &DisplaySnapshot,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let first = self
+            .display
+            .capture(false)
+            .map_err(|error| format!("first settle read failed: {error}"))?;
+        warnings.extend(first.warnings);
+        self.clock.sleep(TOPOLOGY_STABLE_INTERVAL);
+        let second = self
+            .display
+            .capture(false)
+            .map_err(|error| format!("second settle read failed: {error}"))?;
+        warnings.extend(second.warnings);
+
+        if !canonical_layout_matches(&first.snapshot, &second.snapshot) {
+            return Err("display topology did not remain stable for 500 ms".into());
+        }
+        if !canonical_layout_matches(saved, &second.snapshot) {
+            return Err("settled display topology does not match the saved profile".into());
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self, updated: LayoutProfileStore) -> Result<(), LayoutOperationFailure> {
+        updated.save_to(&self.store_path).map_err(|error| {
+            LayoutOperationFailure::new(format!("layout store save failed: {error}"))
+        })?;
+        self.store = updated;
+        Ok(())
+    }
+
+    fn require_persistence(&self) -> Result<(), LayoutOperationFailure> {
+        match self.persistence_failure.as_deref() {
+            Some(failure) => Err(LayoutOperationFailure::new(format!(
+                "layout store is unavailable and was left unchanged: {failure}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn next_profile_id(&mut self) -> String {
+        loop {
+            let candidate = format!(
+                "layout-{}-{}",
+                self.clock.unix_millis(),
+                self.next_profile_sequence
+            );
+            self.next_profile_sequence = self.next_profile_sequence.saturating_add(1);
+            if self
+                .store
+                .profiles
+                .iter()
+                .all(|profile| profile.id != candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn emit_profiles(&self) {
+        self.emit(LayoutEvent::ProfilesChanged {
+            profiles: self
+                .store
+                .profiles
+                .iter()
+                .map(ProfileSummary::from)
+                .collect(),
+            armed_profile_id: self.store.armed_profile_id.clone(),
+        });
+    }
+
+    fn emit(&self, event: LayoutEvent) {
+        (self.emit)(event);
+    }
+
+    fn run(mut self, commands: Receiver<LayoutCommand>) {
+        self.emit_profiles();
+        loop {
+            self.poll_automatic();
+            let command = match self.coordinator.next_deadline() {
+                Some(deadline) => {
+                    let timeout = deadline.saturating_sub(self.clock.monotonic());
+                    match commands.recv_timeout(timeout) {
+                        Ok(command) => Some(command),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match commands.recv() {
+                    Ok(command) => Some(command),
+                    Err(_) => break,
+                },
+            };
+            if let Some(command) = command {
+                if self.handle_command(command) == WorkerControl::Shutdown {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn merge_window_report(report: &mut RestoreReport, windows: RestoreReport) {
+    report.restored_windows = report
+        .restored_windows
+        .saturating_add(windows.restored_windows);
+    report.skipped_windows.extend(windows.skipped_windows);
+    report
+        .indeterminate_windows
+        .extend(windows.indeterminate_windows);
+    report.warnings.extend(windows.warnings);
+}
+
+fn operation_for_command(command: &LayoutCommand, automatic: bool) -> LayoutOperation {
+    match command {
+        LayoutCommand::CreateProfile { .. } => LayoutOperation::CreateProfile,
+        LayoutCommand::UpdateProfile { profile_id, .. } => LayoutOperation::UpdateProfile {
+            profile_id: profile_id.clone(),
+        },
+        LayoutCommand::RestoreProfile { profile_id, .. } => LayoutOperation::RestoreProfile {
+            profile_id: profile_id.clone(),
+            automatic,
+        },
+        LayoutCommand::DeleteProfile { profile_id } => LayoutOperation::DeleteProfile {
+            profile_id: profile_id.clone(),
+        },
+        LayoutCommand::ArmProfile { profile_id } => LayoutOperation::ArmProfile {
+            profile_id: profile_id.clone(),
+        },
+        LayoutCommand::TopologyChanged => LayoutOperation::TopologyChanged,
+        LayoutCommand::RefreshProfiles => LayoutOperation::RefreshProfiles,
+        LayoutCommand::Shutdown => LayoutOperation::Shutdown,
+    }
+}
+
+pub struct LayoutServiceHandle {
+    commands: Sender<LayoutCommand>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl LayoutServiceHandle {
+    pub fn send(&self, command: LayoutCommand) -> Result<(), mpsc::SendError<LayoutCommand>> {
+        self.commands.send(command)
+    }
+
+    pub fn command_sender(&self) -> Sender<LayoutCommand> {
+        self.commands.clone()
+    }
+
+    pub fn shutdown_and_join(mut self) -> io::Result<()> {
+        let _ = self.commands.send(LayoutCommand::Shutdown);
+        if let Some(join) = self.join.take() {
+            join.join()
+                .map_err(|_| io::Error::other("layout worker panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn spawn_layout_worker<D, W, C, E>(
+    worker: LayoutWorker<D, W, C, E>,
+) -> io::Result<LayoutServiceHandle>
+where
+    D: DisplayBackend + Send + 'static,
+    W: WindowBackend + Send + 'static,
+    C: Clock,
+    E: Fn(LayoutEvent) + Send + 'static,
+{
+    let (commands, receiver) = mpsc::channel();
+    let join = thread::Builder::new()
+        .name("layout-profile-worker".into())
+        .spawn(move || worker.run(receiver))?;
+    Ok(LayoutServiceHandle {
+        commands,
+        join: Some(join),
+    })
+}
+
+pub fn spawn_windows_layout_worker<E>(
+    store_path: PathBuf,
+    automatic_experimental_dpi: bool,
+    emit: E,
+) -> io::Result<LayoutServiceHandle>
+where
+    E: Fn(LayoutEvent) + Send + 'static,
+{
+    let (commands, receiver) = mpsc::channel();
+    let join = thread::Builder::new()
+        .name("layout-profile-worker".into())
+        .spawn(move || {
+            let (store, persistence_failure) = match LayoutProfileStore::load_from(&store_path) {
+                Ok(store) => (store, None),
+                Err(error) => {
+                    let operation = LayoutOperation::RefreshProfiles;
+                    emit(LayoutEvent::OperationStarted {
+                        operation: operation.clone(),
+                    });
+                    emit(LayoutEvent::OperationFinished {
+                        operation,
+                        result: Err(LayoutOperationFailure::new(format!(
+                            "layout store load failed: {error}"
+                        ))),
+                    });
+                    (LayoutProfileStore::default(), Some(error.to_string()))
+                }
+            };
+            let mut worker = LayoutWorker::new(
+                store,
+                store_path,
+                WindowsDisplayBackend::new(),
+                WindowsWindowBackend::new(),
+                SystemClock::default(),
+                emit,
+            )
+            .with_automatic_experimental_dpi(automatic_experimental_dpi);
+            if let Some(failure) = persistence_failure {
+                worker = worker.with_unavailable_persistence(failure);
+            }
+            worker.run(receiver);
+        })?;
+    Ok(LayoutServiceHandle {
+        commands,
+        join: Some(join),
+    })
+}
