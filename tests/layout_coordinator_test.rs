@@ -1,6 +1,6 @@
 use polterdesk::layout::coordinator::{
     AutoRestoreCoordinator, AutoRestoreDecision, ObservedTopology, TopologyObservation,
-    AUTO_RESTORE_DEBOUNCE, TOPOLOGY_STABLE_INTERVAL,
+    AUTO_RESTORE_DEBOUNCE, SELF_EVENT_SUPPRESSION_WINDOW, TOPOLOGY_STABLE_INTERVAL,
 };
 use polterdesk::layout::{DisplayEntry, DisplaySnapshot, MonitorFingerprint, Rect};
 use std::time::Duration;
@@ -128,15 +128,15 @@ fn layout_coordinator_exact_set_gates_missing_extra_and_canonical_noop() {
 
     let mut coordinator = AutoRestoreCoordinator::new();
     assert_eq!(
-        coordinator.evaluate(&missing, &saved),
+        coordinator.evaluate(millis(0), &missing, &saved),
         AutoRestoreDecision::WaitingForMonitors { missing: 1 }
     );
     assert_eq!(
-        coordinator.evaluate(&extra, &saved),
+        coordinator.evaluate(millis(0), &extra, &saved),
         AutoRestoreDecision::ExtraMonitors { extra: 1 }
     );
     assert_eq!(
-        coordinator.evaluate(&matching, &saved),
+        coordinator.evaluate(millis(0), &matching, &saved),
         AutoRestoreDecision::AlreadyMatching
     );
 }
@@ -156,11 +156,11 @@ fn layout_coordinator_uses_connected_set_when_a_saved_monitor_is_inactive() {
 
     let mut coordinator = AutoRestoreCoordinator::new();
     assert_eq!(
-        coordinator.evaluate(&exact_connected, &saved),
+        coordinator.evaluate(millis(0), &exact_connected, &saved),
         AutoRestoreDecision::Restore
     );
     assert_eq!(
-        coordinator.evaluate(&extra_connected, &saved),
+        coordinator.evaluate(millis(0), &extra_connected, &saved),
         AutoRestoreDecision::ExtraMonitors { extra: 1 }
     );
 }
@@ -177,19 +177,19 @@ fn layout_coordinator_connected_set_changes_reset_the_attempt_latch() {
     let mut coordinator = AutoRestoreCoordinator::new();
 
     assert_eq!(
-        coordinator.evaluate(&connected, &saved),
+        coordinator.evaluate(millis(0), &connected, &saved),
         AutoRestoreDecision::Restore
     );
     assert_eq!(
-        coordinator.evaluate(&connected, &saved),
+        coordinator.evaluate(millis(0), &connected, &saved),
         AutoRestoreDecision::AlreadyAttempted
     );
     assert_eq!(
-        coordinator.evaluate(&disconnected, &saved),
+        coordinator.evaluate(millis(0), &disconnected, &saved),
         AutoRestoreDecision::WaitingForMonitors { missing: 1 }
     );
     assert_eq!(
-        coordinator.evaluate(&connected, &saved),
+        coordinator.evaluate(millis(0), &connected, &saved),
         AutoRestoreDecision::Restore
     );
 }
@@ -202,19 +202,19 @@ fn layout_coordinator_attempts_once_per_observed_hash_until_topology_changes() {
 
     let mut coordinator = AutoRestoreCoordinator::new();
     assert_eq!(
-        coordinator.evaluate(&displaced, &saved),
+        coordinator.evaluate(millis(0), &displaced, &saved),
         AutoRestoreDecision::Restore
     );
     assert_eq!(
-        coordinator.evaluate(&displaced, &saved),
+        coordinator.evaluate(millis(0), &displaced, &saved),
         AutoRestoreDecision::AlreadyAttempted
     );
     assert_eq!(
-        coordinator.evaluate(&other, &saved),
+        coordinator.evaluate(millis(0), &other, &saved),
         AutoRestoreDecision::WaitingForMonitors { missing: 1 }
     );
     assert_eq!(
-        coordinator.evaluate(&displaced, &saved),
+        coordinator.evaluate(millis(0), &displaced, &saved),
         AutoRestoreDecision::Restore
     );
 }
@@ -226,16 +226,16 @@ fn layout_coordinator_newly_armed_or_updated_profile_gets_a_fresh_attempt() {
     let mut coordinator = AutoRestoreCoordinator::new();
 
     assert_eq!(
-        coordinator.evaluate(&displaced, &saved),
+        coordinator.evaluate(millis(0), &displaced, &saved),
         AutoRestoreDecision::Restore
     );
     assert_eq!(
-        coordinator.evaluate(&displaced, &saved),
+        coordinator.evaluate(millis(0), &displaced, &saved),
         AutoRestoreDecision::AlreadyAttempted
     );
     coordinator.profile_changed();
     assert_eq!(
-        coordinator.evaluate(&displaced, &saved),
+        coordinator.evaluate(millis(0), &displaced, &saved),
         AutoRestoreDecision::Restore
     );
 }
@@ -246,13 +246,13 @@ fn layout_coordinator_suppresses_the_expected_self_generated_topology() {
     let observed = ObservedTopology::from_snapshot(saved.clone());
     let mut coordinator = AutoRestoreCoordinator::new();
 
-    coordinator.suppress_next(saved);
+    coordinator.suppress_next(saved, millis(0));
     assert_eq!(
-        coordinator.evaluate(&observed, &observed.snapshot),
+        coordinator.evaluate(millis(1), &observed, &observed.snapshot),
         AutoRestoreDecision::SuppressedSelfEvent
     );
     assert_eq!(
-        coordinator.evaluate(&observed, &observed.snapshot),
+        coordinator.evaluate(millis(1), &observed, &observed.snapshot),
         AutoRestoreDecision::AlreadyMatching
     );
 }
@@ -270,9 +270,57 @@ fn layout_coordinator_self_suppression_uses_canonical_topology_not_serialized_de
     let observed = ObservedTopology::from_snapshot(current);
     let mut coordinator = AutoRestoreCoordinator::new();
 
-    coordinator.suppress_next(saved.clone());
+    coordinator.suppress_next(saved.clone(), millis(0));
     assert_eq!(
-        coordinator.evaluate(&observed, &saved),
+        coordinator.evaluate(millis(1), &observed, &saved),
         AutoRestoreDecision::SuppressedSelfEvent
+    );
+}
+
+#[test]
+fn layout_coordinator_suppression_never_swallows_extra_or_missing_connected_sets() {
+    let one_monitor = topology(vec![entry("A", 0, true)]);
+    let inactive_extra = ObservedTopology::from_snapshot_and_monitors(
+        one_monitor.clone(),
+        vec![monitor("A"), monitor("B")],
+    );
+    let mut coordinator = AutoRestoreCoordinator::new();
+    coordinator.suppress_next(one_monitor.clone(), millis(0));
+    assert_eq!(
+        coordinator.evaluate(millis(1), &inactive_extra, &one_monitor),
+        AutoRestoreDecision::ExtraMonitors { extra: 1 }
+    );
+
+    let two_monitors = topology(vec![entry("A", 0, true), entry("B", 1920, false)]);
+    let missing_connected =
+        ObservedTopology::from_snapshot_and_monitors(two_monitors.clone(), vec![monitor("A")]);
+    coordinator.suppress_next(two_monitors.clone(), millis(10));
+    assert_eq!(
+        coordinator.evaluate(millis(11), &missing_connected, &two_monitors),
+        AutoRestoreDecision::WaitingForMonitors { missing: 1 }
+    );
+}
+
+#[test]
+fn layout_coordinator_suppression_expires_and_profile_changes_clear_it() {
+    let saved = topology(vec![entry("A", 0, true)]);
+    let observed = ObservedTopology::from_snapshot(saved.clone());
+    let mut coordinator = AutoRestoreCoordinator::new();
+
+    coordinator.suppress_next(saved.clone(), millis(100));
+    assert_eq!(
+        coordinator.evaluate(
+            millis(100) + SELF_EVENT_SUPPRESSION_WINDOW + millis(1),
+            &observed,
+            &saved,
+        ),
+        AutoRestoreDecision::AlreadyMatching
+    );
+
+    coordinator.suppress_next(saved.clone(), millis(10_000));
+    coordinator.profile_changed();
+    assert_eq!(
+        coordinator.evaluate(millis(10_001), &observed, &saved),
+        AutoRestoreDecision::AlreadyMatching
     );
 }

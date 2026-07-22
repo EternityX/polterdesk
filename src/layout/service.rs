@@ -376,7 +376,7 @@ where
                     });
                     return;
                 };
-                match self.coordinator.evaluate(&observed, saved) {
+                match self.coordinator.evaluate(now, &observed, saved) {
                     AutoRestoreDecision::Restore => self.restore_profile_command(
                         &profile.id,
                         self.automatic_experimental_dpi,
@@ -627,7 +627,8 @@ where
                 return report;
             }
             if matches!(report.topology, TopologyOutcome::Applied) {
-                self.coordinator.suppress_next(saved.clone());
+                self.coordinator
+                    .suppress_next(saved.clone(), self.clock.monotonic());
             }
         }
 

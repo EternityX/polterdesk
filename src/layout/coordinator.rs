@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub const AUTO_RESTORE_DEBOUNCE: Duration = Duration::from_millis(1500);
 pub const TOPOLOGY_STABLE_INTERVAL: Duration = Duration::from_millis(500);
+pub const SELF_EVENT_SUPPRESSION_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedTopology {
@@ -64,7 +65,14 @@ pub struct AutoRestoreCoordinator {
     first_read: Option<ObservedTopology>,
     observed_hash: Option<String>,
     attempted_observed_hash: bool,
-    suppressed_snapshot: Option<DisplaySnapshot>,
+    suppression: Option<SelfEventSuppression>,
+}
+
+#[derive(Debug)]
+struct SelfEventSuppression {
+    expected_snapshot: DisplaySnapshot,
+    expected_monitors: Vec<MonitorFingerprint>,
+    expires_at: Duration,
 }
 
 impl AutoRestoreCoordinator {
@@ -89,7 +97,7 @@ impl AutoRestoreCoordinator {
     pub fn profile_changed(&mut self) {
         self.observed_hash = None;
         self.attempted_observed_hash = false;
-        self.suppressed_snapshot = None;
+        self.suppression = None;
     }
 
     pub fn record_read(
@@ -119,24 +127,28 @@ impl AutoRestoreCoordinator {
         TopologyObservation::Stable(observed)
     }
 
-    pub fn suppress_next(&mut self, expected: DisplaySnapshot) {
-        self.suppressed_snapshot = Some(expected);
+    pub fn suppress_next(&mut self, expected: DisplaySnapshot, now: Duration) {
+        let expected_monitors = expected
+            .entries
+            .iter()
+            .map(|entry| entry.monitor.clone())
+            .collect();
+        self.suppression = Some(SelfEventSuppression {
+            expected_snapshot: expected,
+            expected_monitors,
+            expires_at: now.saturating_add(SELF_EVENT_SUPPRESSION_WINDOW),
+        });
     }
 
     pub fn evaluate(
         &mut self,
+        now: Duration,
         observed: &ObservedTopology,
         saved: &DisplaySnapshot,
     ) -> AutoRestoreDecision {
         if self.observed_hash.as_deref() != Some(&observed.hash) {
             self.observed_hash = Some(observed.hash.clone());
             self.attempted_observed_hash = false;
-        }
-
-        if let Some(expected) = self.suppressed_snapshot.take() {
-            if canonical_layout_matches(&expected, &observed.snapshot) {
-                return AutoRestoreDecision::SuppressedSelfEvent;
-            }
         }
 
         let saved_monitors: Vec<_> = saved
@@ -159,6 +171,23 @@ impl AutoRestoreCoordinator {
             Err(MonitorMatchError::Ambiguous { .. }) => {
                 return AutoRestoreDecision::AmbiguousMonitors;
             }
+        }
+
+        if self
+            .suppression
+            .as_ref()
+            .is_some_and(|suppression| now > suppression.expires_at)
+        {
+            self.suppression = None;
+        }
+        let suppresses_observation = self.suppression.as_ref().is_some_and(|suppression| {
+            canonical_layout_matches(&suppression.expected_snapshot, &observed.snapshot)
+                && match_monitors(&suppression.expected_monitors, &observed.connected_monitors)
+                    .is_ok()
+        });
+        if suppresses_observation {
+            self.suppression = None;
+            return AutoRestoreDecision::SuppressedSelfEvent;
         }
 
         if canonical_layout_matches(saved, &observed.snapshot) {
