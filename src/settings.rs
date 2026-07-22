@@ -104,6 +104,9 @@ pub struct Settings {
     /// Enables the opt-in, unsupported DPI restoration backend for layout profiles.
     #[serde(default)]
     pub experimental_dpi_restore: bool,
+    /// Allows documented maximized-state restoration even though it may activate or reorder windows.
+    #[serde(default)]
+    pub restore_maximized_windows: bool,
 }
 
 fn default_true() -> bool {
@@ -127,6 +130,7 @@ impl Default for Settings {
             taskbar_hotkey: None,
             taskbar_original_state: None,
             experimental_dpi_restore: false,
+            restore_maximized_windows: false,
         }
     }
 }
