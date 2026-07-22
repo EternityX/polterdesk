@@ -100,6 +100,12 @@ impl AutoRestoreCoordinator {
         self.suppression = None;
     }
 
+    /// Allows a cancelled automatic attempt to retry without disturbing suppression installed by
+    /// a newer command that ran at the cancellation checkpoint.
+    pub fn automatic_attempt_cancelled(&mut self) {
+        self.attempted_observed_hash = false;
+    }
+
     pub fn record_read(
         &mut self,
         now: Duration,

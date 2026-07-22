@@ -227,13 +227,19 @@ pub enum WorkerControl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutomaticCheckpoint {
     Proceed,
-    Cancel,
+    Cancel(AutomaticCancellation),
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutomaticCancellation {
+    Control,
+    Topology,
 }
 
 enum Interruptible<T> {
     Complete(T),
-    Cancelled(T),
+    Cancelled(T, AutomaticCancellation),
     Shutdown(T),
 }
 
@@ -424,21 +430,28 @@ where
         &mut self,
         commands: &Receiver<LayoutCommand>,
         handled_topology_generation: &mut u64,
-    ) -> (bool, WorkerControl) {
+    ) -> (bool, bool, WorkerControl) {
         let mut processed = false;
+        let mut topology_invalidated = false;
         loop {
             match commands.try_recv() {
                 Ok(command) => {
                     processed = true;
+                    topology_invalidated |= matches!(
+                        &command,
+                        LayoutCommand::TopologyChanged | LayoutCommand::RestoreProfile { .. }
+                    );
                     if self.handle_received_command(command, handled_topology_generation)
                         == WorkerControl::Shutdown
                     {
-                        return (processed, WorkerControl::Shutdown);
+                        return (processed, topology_invalidated, WorkerControl::Shutdown);
                     }
                 }
-                Err(TryRecvError::Empty) => return (processed, WorkerControl::Continue),
+                Err(TryRecvError::Empty) => {
+                    return (processed, topology_invalidated, WorkerControl::Continue);
+                }
                 Err(TryRecvError::Disconnected) => {
-                    return (processed, WorkerControl::Shutdown);
+                    return (processed, topology_invalidated, WorkerControl::Shutdown);
                 }
             }
         }
@@ -453,15 +466,17 @@ where
         };
         let generation_changed_before =
             context.topology_generation.load(Ordering::SeqCst) != context.attempt_generation;
-        let (processed, control) =
+        let (processed, command_invalidated_topology, control) =
             self.drain_queued_commands(context.commands, context.handled_topology_generation);
         if control == WorkerControl::Shutdown {
             return AutomaticCheckpoint::Shutdown;
         }
         let generation_changed_after =
             context.topology_generation.load(Ordering::SeqCst) != context.attempt_generation;
-        if processed || generation_changed_before || generation_changed_after {
-            AutomaticCheckpoint::Cancel
+        if command_invalidated_topology || generation_changed_before || generation_changed_after {
+            AutomaticCheckpoint::Cancel(AutomaticCancellation::Topology)
+        } else if processed {
+            AutomaticCheckpoint::Cancel(AutomaticCancellation::Control)
         } else {
             AutomaticCheckpoint::Proceed
         }
@@ -522,13 +537,13 @@ where
                 });
         match self.automatic_checkpoint(command_context.as_deref_mut()) {
             AutomaticCheckpoint::Proceed => {}
-            AutomaticCheckpoint::Cancel => return WorkerControl::Continue,
+            AutomaticCheckpoint::Cancel(_) => return WorkerControl::Continue,
             AutomaticCheckpoint::Shutdown => return WorkerControl::Shutdown,
         }
         let capture = self.display.capture(false);
         match self.automatic_checkpoint(command_context.as_deref_mut()) {
             AutomaticCheckpoint::Proceed => {}
-            AutomaticCheckpoint::Cancel => return WorkerControl::Continue,
+            AutomaticCheckpoint::Cancel(_) => return WorkerControl::Continue,
             AutomaticCheckpoint::Shutdown => return WorkerControl::Shutdown,
         }
         let capture = match capture {
@@ -554,7 +569,7 @@ where
         let connected_monitors = self.display.current_monitors();
         match self.automatic_checkpoint(command_context.as_deref_mut()) {
             AutomaticCheckpoint::Proceed => {}
-            AutomaticCheckpoint::Cancel => return WorkerControl::Continue,
+            AutomaticCheckpoint::Cancel(_) => return WorkerControl::Continue,
             AutomaticCheckpoint::Shutdown => return WorkerControl::Shutdown,
         }
         let connected_monitors = match connected_monitors {
@@ -623,8 +638,9 @@ where
                                 command_context,
                             ) {
                                 Interruptible::Complete(result) => result,
-                                Interruptible::Cancelled(result) => {
-                                    observation_invalidated = true;
+                                Interruptible::Cancelled(result, cancellation) => {
+                                    observation_invalidated =
+                                        cancellation == AutomaticCancellation::Topology;
                                     result
                                 }
                                 Interruptible::Shutdown(result) => {
@@ -844,7 +860,7 @@ where
             None,
         ) {
             Interruptible::Complete(result) => result,
-            Interruptible::Cancelled(_) | Interruptible::Shutdown(_) => {
+            Interruptible::Cancelled(_, _) | Interruptible::Shutdown(_) => {
                 unreachable!("manual restores do not use automatic cancellation checkpoints")
             }
         }
@@ -877,12 +893,13 @@ where
             Interruptible::Complete(report) => {
                 Interruptible::Complete(Ok(LayoutOperationSuccess::RestoreCompleted { report }))
             }
-            Interruptible::Cancelled(report) => {
-                Interruptible::Cancelled(interrupted_restore_result(
+            Interruptible::Cancelled(report, cancellation) => Interruptible::Cancelled(
+                interrupted_restore_result(
                     report,
                     "automatic restore cancelled because a newer command was processed",
-                ))
-            }
+                ),
+                cancellation,
+            ),
             Interruptible::Shutdown(report) => Interruptible::Shutdown(interrupted_restore_result(
                 report,
                 "automatic restore cancelled by shutdown",
@@ -942,8 +959,12 @@ where
                         .push(format!("window restore skipped: {error}"));
                     return Interruptible::Complete(report);
                 }
-                Ok(Interruptible::Cancelled(())) => {
-                    return self.interrupt_restore(report, saved, AutomaticCheckpoint::Cancel);
+                Ok(Interruptible::Cancelled((), cancellation)) => {
+                    return self.interrupt_restore(
+                        report,
+                        saved,
+                        AutomaticCheckpoint::Cancel(cancellation),
+                    );
                 }
                 Ok(Interruptible::Shutdown(())) => {
                     return self.interrupt_restore(report, saved, AutomaticCheckpoint::Shutdown);
@@ -983,18 +1004,20 @@ where
         saved: &DisplaySnapshot,
         checkpoint: AutomaticCheckpoint,
     ) -> Interruptible<RestoreReport> {
-        if checkpoint == AutomaticCheckpoint::Cancel {
-            // evaluate() marks the observed hash attempted before backend mutation. Reset that
-            // marker without erasing a fresh debounce installed by TopologyChanged.
-            self.coordinator.profile_changed();
-        }
-        if matches!(report.topology, TopologyOutcome::Applied) {
-            self.coordinator
-                .suppress_next(saved.clone(), self.clock.monotonic());
-        }
         match checkpoint {
             AutomaticCheckpoint::Proceed => Interruptible::Complete(report),
-            AutomaticCheckpoint::Cancel => Interruptible::Cancelled(report),
+            AutomaticCheckpoint::Cancel(cancellation) => {
+                // evaluate() marks the observation attempted before backend mutation. Reset only
+                // that latch, preserving coordinator state installed by commands just drained.
+                self.coordinator.automatic_attempt_cancelled();
+                if cancellation == AutomaticCancellation::Control
+                    && matches!(report.topology, TopologyOutcome::Applied)
+                {
+                    self.coordinator
+                        .suppress_next(saved.clone(), self.clock.monotonic());
+                }
+                Interruptible::Cancelled(report, cancellation)
+            }
             AutomaticCheckpoint::Shutdown => Interruptible::Shutdown(report),
         }
     }
@@ -1038,7 +1061,9 @@ where
         let first = self.display.capture(false);
         match self.automatic_checkpoint(command_context.as_deref_mut()) {
             AutomaticCheckpoint::Proceed => {}
-            AutomaticCheckpoint::Cancel => return Ok(Interruptible::Cancelled(())),
+            AutomaticCheckpoint::Cancel(cancellation) => {
+                return Ok(Interruptible::Cancelled((), cancellation));
+            }
             AutomaticCheckpoint::Shutdown => return Ok(Interruptible::Shutdown(())),
         }
         let first = match first {
@@ -1049,13 +1074,17 @@ where
         self.clock.sleep(TOPOLOGY_STABLE_INTERVAL);
         match self.automatic_checkpoint(command_context.as_deref_mut()) {
             AutomaticCheckpoint::Proceed => {}
-            AutomaticCheckpoint::Cancel => return Ok(Interruptible::Cancelled(())),
+            AutomaticCheckpoint::Cancel(cancellation) => {
+                return Ok(Interruptible::Cancelled((), cancellation));
+            }
             AutomaticCheckpoint::Shutdown => return Ok(Interruptible::Shutdown(())),
         }
         let second = self.display.capture(false);
         match self.automatic_checkpoint(command_context) {
             AutomaticCheckpoint::Proceed => {}
-            AutomaticCheckpoint::Cancel => return Ok(Interruptible::Cancelled(())),
+            AutomaticCheckpoint::Cancel(cancellation) => {
+                return Ok(Interruptible::Cancelled((), cancellation));
+            }
             AutomaticCheckpoint::Shutdown => return Ok(Interruptible::Shutdown(())),
         }
         let second = match second {
@@ -1147,7 +1176,7 @@ where
         self.emit_profiles();
         let mut handled_topology_generation = 0_u64;
         loop {
-            let (_, control) =
+            let (_, _, control) =
                 self.drain_queued_commands(&commands, &mut handled_topology_generation);
             if control == WorkerControl::Shutdown {
                 break;

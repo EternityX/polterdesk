@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +59,8 @@ struct FakeDisplayState {
     monitor_latency: Duration,
     capture_count: usize,
     capture_block: Option<CaptureBlock>,
+    monitor_count: usize,
+    monitor_block: Option<CaptureBlock>,
 }
 
 #[derive(Clone)]
@@ -66,6 +68,17 @@ struct CaptureBlock {
     call_number: usize,
     started: mpsc::SyncSender<()>,
     released: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CaptureBlock {
+    fn wait(&self) {
+        self.started.send(()).expect("signal blocked backend call");
+        let (released, wake) = &*self.released;
+        let mut released = released.lock().expect("backend release state");
+        while !*released {
+            released = wake.wait(released).expect("wait for backend release");
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -92,12 +105,7 @@ impl DisplayBackend for FakeDisplay {
             .filter(|block| block.call_number == capture_count);
         drop(state);
         if let Some(block) = capture_block {
-            block.started.send(()).expect("signal blocked capture");
-            let (released, wake) = &*block.released;
-            let mut released = released.lock().expect("capture release state");
-            while !*released {
-                released = wake.wait(released).expect("wait for capture release");
-            }
+            block.wait();
         }
         if let Some(clock) = clock {
             clock.advance(latency);
@@ -107,6 +115,8 @@ impl DisplayBackend for FakeDisplay {
 
     fn current_monitors(&mut self) -> Result<Vec<MonitorFingerprint>, DisplayError> {
         let mut state = self.0.lock().expect("fake display state");
+        state.monitor_count += 1;
+        let monitor_count = state.monitor_count;
         state.calls.push("display.current_monitors".into());
         state.call_threads.push(std::thread::current().id());
         let result = state.current_monitors.pop_front().unwrap_or_else(|| {
@@ -116,7 +126,14 @@ impl DisplayBackend for FakeDisplay {
         });
         let clock = state.clock.clone();
         let latency = state.monitor_latency;
+        let monitor_block = state
+            .monitor_block
+            .clone()
+            .filter(|block| block.call_number == monitor_count);
         drop(state);
+        if let Some(block) = monitor_block {
+            block.wait();
+        }
         if let Some(clock) = clock {
             clock.advance(latency);
         }
@@ -192,6 +209,48 @@ impl Clock for ManualClock {
 
     fn sleep(&self, duration: Duration) {
         self.sleeps.lock().expect("sleep log").push(duration);
+        self.advance(duration);
+    }
+}
+
+#[derive(Clone)]
+struct AdvancingClock {
+    started: Instant,
+    offset_millis: Arc<AtomicU64>,
+}
+
+impl Default for AdvancingClock {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            offset_millis: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl AdvancingClock {
+    fn advance(&self, duration: Duration) {
+        self.offset_millis.fetch_add(
+            u64::try_from(duration.as_millis()).expect("test duration fits u64"),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+impl Clock for AdvancingClock {
+    fn monotonic(&self) -> Duration {
+        self.started.elapsed().saturating_add(Duration::from_millis(
+            self.offset_millis.load(Ordering::SeqCst),
+        ))
+    }
+
+    fn unix_millis(&self) -> u64 {
+        1_700_000_000_000_u64
+            .saturating_add(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
+            .saturating_add(self.offset_millis.load(Ordering::SeqCst))
+    }
+
+    fn sleep(&self, duration: Duration) {
         self.advance(duration);
     }
 }
@@ -283,6 +342,20 @@ fn event_log() -> (
     (events, move |event| {
         output.lock().expect("events").push(event)
     })
+}
+
+fn recv_layout_event(
+    receiver: &mpsc::Receiver<LayoutEvent>,
+    mut predicate: impl FnMut(&LayoutEvent) -> bool,
+) -> LayoutEvent {
+    loop {
+        let event = receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("receive expected layout event");
+        if predicate(&event) {
+            return event;
+        }
+    }
 }
 
 #[test]
@@ -1164,6 +1237,338 @@ fn layout_service_queued_controls_cancel_a_blocked_automatic_restore() {
             LayoutOperation::Shutdown,
         ],
         "the cancellation checkpoint must preserve queued-command FIFO order"
+    );
+}
+
+#[test]
+fn layout_service_newer_manual_restore_suppression_survives_stale_automatic_cancellation() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = AdvancingClock::default();
+    let saved_a = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    let mut saved_b = saved_a.clone();
+    saved_b.entries[0].refresh_rate_millihz = 75_000;
+    let (monitor_started_tx, monitor_started_rx) = mpsc::sync_channel(1);
+    let monitor_released = Arc::new((Mutex::new(false), Condvar::new()));
+
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_b.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_b.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_b.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_b.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_a.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_a.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..8).map(|_| Ok(vec![monitor("A")])));
+        state
+            .restores
+            .extend([successful_display_restore(), successful_display_restore()]);
+        state.monitor_block = Some(CaptureBlock {
+            call_number: 4,
+            started: monitor_started_tx,
+            released: monitor_released.clone(),
+        });
+    }
+
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("a".into()),
+        ..LayoutProfileStore::default()
+    };
+    store
+        .profiles
+        .push(profile("a", ProfileScope::DisplaysOnly, saved_a));
+    store
+        .profiles
+        .push(profile("b", ProfileScope::DisplaysOnly, saved_b.clone()));
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        clock.clone(),
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+    while event_rx.try_recv().is_ok() {}
+
+    let service = spawn_layout_worker(worker).expect("spawn layout worker");
+    monitor_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stale automatic exact-set read should block");
+    service
+        .send(LayoutCommand::RestoreProfile {
+            profile_id: "b".into(),
+            experimental_dpi: false,
+            restore_maximized_windows: false,
+        })
+        .unwrap();
+    {
+        let (released, wake) = &*monitor_released;
+        *released.lock().expect("monitor release state") = true;
+        wake.notify_all();
+    }
+
+    let manual_result = recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: false,
+                },
+                ..
+            } if profile_id == "b"
+        )
+    });
+    assert!(
+        matches!(
+            &manual_result,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::RestoreCompleted { report }),
+                ..
+            } if matches!(report.topology, TopologyOutcome::Applied) && report.warnings.is_empty()
+        ),
+        "manual B restore must apply before cancellation, got {manual_result:?}"
+    );
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: true,
+                },
+                ..
+            } if profile_id == "a"
+        )
+    });
+
+    service.send(LayoutCommand::TopologyChanged).unwrap();
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::TopologyChanged,
+                ..
+            }
+        )
+    });
+    clock.advance(Duration::from_millis(1500));
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: false })
+        .unwrap();
+
+    let self_event_result = recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: true,
+                },
+                ..
+            } if profile_id == "a"
+        )
+    });
+    assert!(
+        matches!(
+            &self_event_result,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::NoChange { reason }),
+                ..
+            } if reason.contains("suppressed self-generated")
+        ),
+        "expected B self-event suppression, got {self_event_result:?}"
+    );
+    service.shutdown_and_join().expect("shutdown layout worker");
+
+    assert_eq!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("display.restore"))
+            .count(),
+        1,
+        "the manual B restore must not be undone by stale automatic A"
+    );
+}
+
+#[test]
+fn layout_service_policy_cancellation_republishes_restore_availability() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = AdvancingClock::default();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    let (monitor_started_tx, monitor_started_rx) = mpsc::sync_channel(1);
+    let monitor_released = Arc::new((Mutex::new(false), Condvar::new()));
+
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..4).map(|_| Ok(vec![monitor("A")])));
+        state.monitor_block = Some(CaptureBlock {
+            call_number: 4,
+            started: monitor_started_tx,
+            released: monitor_released.clone(),
+        });
+    }
+
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("a".into()),
+        ..LayoutProfileStore::default()
+    };
+    store
+        .profiles
+        .push(profile("a", ProfileScope::DisplaysOnly, saved));
+    let (event_tx, event_rx) = mpsc::channel();
+    let worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        clock.clone(),
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+    );
+    let service = spawn_layout_worker(worker).expect("spawn layout worker");
+
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles[0].restore_availability == ProfileRestoreAvailability::Ready
+        )
+    });
+    service.send(LayoutCommand::TopologyChanged).unwrap();
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if matches!(
+                    profiles[0].restore_availability,
+                    ProfileRestoreAvailability::Unavailable { .. }
+                )
+        )
+    });
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::TopologyChanged,
+                ..
+            }
+        )
+    });
+
+    clock.advance(Duration::from_millis(1500));
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: true })
+        .unwrap();
+    monitor_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("automatic exact-set read should block");
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: false })
+        .unwrap();
+    {
+        let (released, wake) = &*monitor_released;
+        *released.lock().expect("monitor release state") = true;
+        wake.notify_all();
+    }
+
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::SetExperimentalDpi { enabled: false },
+                ..
+            }
+        )
+    });
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: true,
+                },
+                ..
+            } if profile_id == "a"
+        )
+    });
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles[0].restore_availability == ProfileRestoreAvailability::Ready
+        )
+    });
+    service.shutdown_and_join().expect("shutdown layout worker");
+
+    assert!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| !call.starts_with("display.restore")),
+        "policy cancellation must stop stale automatic display mutation"
     );
 }
 
