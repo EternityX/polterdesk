@@ -36,6 +36,16 @@ impl HideIconsTheme {
         rgb(0x74c7ec).into()
     }
 
+    /// Danger: Catppuccin Mocha red #f38ba8
+    pub fn danger() -> gpui::Hsla {
+        rgb(0xf38ba8).into()
+    }
+
+    /// Warning: Catppuccin Mocha yellow #f9e2af
+    pub fn warning() -> gpui::Hsla {
+        rgb(0xf9e2af).into()
+    }
+
     /// Text primary: Catppuccin Mocha text #cdd6f4
     pub fn text_primary() -> gpui::Hsla {
         rgb(0xcdd6f4).into()

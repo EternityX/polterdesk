@@ -1,9 +1,12 @@
 use polterdesk::layout::service::{
-    LayoutCommand, LayoutEvent, LayoutOperation, LayoutOperationSuccess,
+    LayoutCommand, LayoutEvent, LayoutOperation, LayoutOperationFailure, LayoutOperationSuccess,
     ProfileRestoreAvailability, ProfileStatus,
 };
-use polterdesk::layout::{ProfileScope, ProfileSummary};
-use polterdesk::ui::layouts_tab::{LayoutAction, LayoutsViewModel};
+use polterdesk::layout::{
+    DpiOutcome, ProfileScope, ProfileSummary, RestoreReport, SkippedWindow, TopologyOutcome,
+    WindowIdentity,
+};
+use polterdesk::ui::layouts_tab::{LayoutAction, LayoutsViewModel, StatusTone};
 use polterdesk::winapi_thread::{
     enqueue_topology_changed, should_enqueue_topology, should_shutdown_winapi,
     shutdown_allows_join, WM_SHUTDOWN,
@@ -135,6 +138,194 @@ fn layouts_view_model_turns_actions_into_commands_and_tracks_events() {
         .status_message()
         .unwrap()
         .contains("DPI query unavailable"));
+}
+
+fn finish_restore(model: &mut LayoutsViewModel, report: RestoreReport) {
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation: LayoutOperation::RestoreProfile {
+            profile_id: "desk".into(),
+            automatic: false,
+        },
+        result: Ok(LayoutOperationSuccess::RestoreCompleted { report }),
+    });
+}
+
+#[test]
+fn layouts_restore_status_surfaces_topology_failure_reason_as_error() {
+    let mut model = LayoutsViewModel::default();
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            topology: TopologyOutcome::Failed("display driver rejected the layout".into()),
+            dpi: DpiOutcome::NotRequested,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(model.status_tone(), StatusTone::Error);
+    let status = model.status_message().unwrap();
+    assert!(status.contains("Topology: failed"));
+    assert!(status.contains("display driver rejected the layout"));
+    assert!(status.contains("DPI: not requested"));
+}
+
+#[test]
+fn layouts_restore_status_treats_rolled_back_topology_as_error() {
+    let mut model = LayoutsViewModel::default();
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            topology: TopologyOutcome::RolledBack,
+            dpi: DpiOutcome::NotRequested,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(model.status_tone(), StatusTone::Error);
+    assert!(model
+        .status_message()
+        .unwrap()
+        .contains("Topology: rolled back"));
+}
+
+#[test]
+fn layouts_restore_status_surfaces_skipped_topology_reason_as_warning() {
+    let mut model = LayoutsViewModel::default();
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            topology: TopologyOutcome::Skipped("saved monitor is disconnected".into()),
+            dpi: DpiOutcome::NotRequested,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(model.status_tone(), StatusTone::Warning);
+    let status = model.status_message().unwrap();
+    assert!(status.contains("Topology: skipped"));
+    assert!(status.contains("saved monitor is disconnected"));
+}
+
+#[test]
+fn layouts_restore_status_surfaces_dpi_failure_reason_as_warning() {
+    let mut model = LayoutsViewModel::default();
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            topology: TopologyOutcome::Applied,
+            dpi: DpiOutcome::Failed("DPI setter is unavailable".into()),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(model.status_tone(), StatusTone::Warning);
+    let status = model.status_message().unwrap();
+    assert!(status.contains("Topology: applied"));
+    assert!(status.contains("DPI: failed"));
+    assert!(status.contains("DPI setter is unavailable"));
+}
+
+#[test]
+fn layouts_restore_status_warns_with_warning_and_indeterminate_reasons() {
+    let mut model = LayoutsViewModel::default();
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            topology: TopologyOutcome::AlreadyMatching,
+            dpi: DpiOutcome::Skipped("experimental DPI restore is disabled".into()),
+            indeterminate_windows: vec![SkippedWindow {
+                identity: WindowIdentity {
+                    title: "Editor".into(),
+                    ..Default::default()
+                },
+                reason: "window changed before placement could be verified".into(),
+            }],
+            warnings: vec!["one elevated window could not be inspected".into()],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(model.status_tone(), StatusTone::Warning);
+    let status = model.status_message().unwrap();
+    assert!(status.contains("DPI: skipped"));
+    assert!(status.contains("experimental DPI restore is disabled"));
+    assert!(status.contains("window changed before placement could be verified"));
+    assert!(status.contains("one elevated window could not be inspected"));
+}
+
+#[test]
+fn layouts_restore_status_keeps_successful_and_noop_outcomes_neutral() {
+    for topology in [TopologyOutcome::Applied, TopologyOutcome::AlreadyMatching] {
+        let mut model = LayoutsViewModel::default();
+        finish_restore(
+            &mut model,
+            RestoreReport {
+                topology,
+                dpi: DpiOutcome::Applied,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(model.status_tone(), StatusTone::Neutral);
+    }
+}
+
+#[test]
+fn layouts_create_form_survives_enqueue_and_failed_capture_or_persistence() {
+    let mut model = LayoutsViewModel::default();
+    model.begin_create();
+    model.set_create_name("Studio desk");
+    model.set_create_scope(ProfileScope::DisplaysAndWindows);
+    let command = model.save_create(false).unwrap();
+    model.mark_command_sent(&command);
+
+    assert!(model.is_creating());
+    assert_eq!(model.create_name(), "Studio desk");
+    assert_eq!(model.create_scope(), ProfileScope::DisplaysAndWindows);
+
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation: LayoutOperation::CreateProfile,
+        result: Err(LayoutOperationFailure {
+            message: "display capture failed".into(),
+        }),
+    });
+
+    assert!(model.is_creating());
+    assert_eq!(model.create_name(), "Studio desk");
+    assert_eq!(model.create_scope(), ProfileScope::DisplaysAndWindows);
+    assert_eq!(model.status_tone(), StatusTone::Error);
+}
+
+#[test]
+fn layouts_create_form_resets_only_after_matching_profile_created_success() {
+    let mut model = LayoutsViewModel::default();
+    model.begin_create();
+    model.set_create_name("Studio desk");
+    model.set_create_scope(ProfileScope::WindowsOnly);
+
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation: LayoutOperation::UpdateProfile {
+            profile_id: "existing".into(),
+        },
+        result: Ok(LayoutOperationSuccess::ProfileCreated {
+            profile_id: "new".into(),
+            warnings: Vec::new(),
+        }),
+    });
+    assert!(model.is_creating());
+    assert_eq!(model.create_name(), "Studio desk");
+
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation: LayoutOperation::CreateProfile,
+        result: Ok(LayoutOperationSuccess::ProfileCreated {
+            profile_id: "new".into(),
+            warnings: Vec::new(),
+        }),
+    });
+
+    assert!(!model.is_creating());
+    assert_eq!(model.create_name(), "");
+    assert_eq!(model.create_scope(), ProfileScope::DisplaysOnly);
 }
 
 #[test]

@@ -4,7 +4,7 @@ use crate::layout::service::{
     LayoutCommand, LayoutEvent, LayoutOperation, LayoutOperationResult, LayoutOperationSuccess,
     ProfileRestoreAvailability, ProfileStatus,
 };
-use crate::layout::ProfileScope;
+use crate::layout::{DpiOutcome, ProfileScope, RestoreReport, SkippedWindow, TopologyOutcome};
 use crate::ui::settings_window::SettingsView;
 use crate::ui::theme::HideIconsTheme;
 use gpui::prelude::FluentBuilder as _;
@@ -18,6 +18,24 @@ pub enum LayoutAction {
     Update,
     ArmToggle,
     Delete,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusTone {
+    #[default]
+    Neutral,
+    Warning,
+    Error,
+}
+
+impl StatusTone {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Error, _) | (_, Self::Error) => Self::Error,
+            (Self::Warning, _) | (_, Self::Warning) => Self::Warning,
+            _ => Self::Neutral,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +82,7 @@ pub struct LayoutsViewModel {
     create_scope: ProfileScope,
     busy_operation: Option<LayoutOperation>,
     status_message: Option<String>,
-    status_is_error: bool,
+    status_tone: StatusTone,
 }
 
 impl Default for LayoutsViewModel {
@@ -77,7 +95,7 @@ impl Default for LayoutsViewModel {
             create_scope: ProfileScope::DisplaysOnly,
             busy_operation: None,
             status_message: None,
-            status_is_error: false,
+            status_tone: StatusTone::Neutral,
         }
     }
 }
@@ -130,12 +148,12 @@ impl LayoutsViewModel {
         self.status_message.as_deref()
     }
 
-    pub fn status_is_error(&self) -> bool {
-        self.status_is_error
+    pub fn status_tone(&self) -> StatusTone {
+        self.status_tone
     }
 
     pub fn set_local_error(&mut self, message: impl Into<String>) {
-        self.status_is_error = true;
+        self.status_tone = StatusTone::Error;
         self.status_message = Some(message.into());
     }
 
@@ -162,7 +180,7 @@ impl LayoutsViewModel {
             LayoutCommand::RefreshProfiles => LayoutOperation::RefreshProfiles,
             LayoutCommand::Shutdown => LayoutOperation::Shutdown,
         });
-        self.status_is_error = false;
+        self.status_tone = StatusTone::Neutral;
         self.status_message = Some("Layout command queued…".into());
     }
 
@@ -251,14 +269,25 @@ impl LayoutsViewModel {
             }
             LayoutEvent::OperationStarted { operation } => {
                 self.busy_operation = Some(operation.clone());
-                self.status_is_error = false;
+                self.status_tone = StatusTone::Neutral;
                 self.status_message =
                     Some(format!("{}…", operation_present_participle(&operation)));
             }
             LayoutEvent::OperationFinished { operation, result } => {
                 self.busy_operation = None;
-                self.status_is_error = result.is_err();
-                self.status_message = Some(format_operation_result(&operation, &result));
+                let create_succeeded = matches!(
+                    (&operation, &result),
+                    (
+                        LayoutOperation::CreateProfile,
+                        Ok(LayoutOperationSuccess::ProfileCreated { .. })
+                    )
+                );
+                let status = format_operation_result(&operation, &result);
+                self.status_tone = status.tone;
+                self.status_message = Some(status.message);
+                if create_succeeded {
+                    self.cancel_create();
+                }
             }
         }
     }
@@ -301,9 +330,20 @@ fn operation_present_participle(operation: &LayoutOperation) -> &'static str {
     }
 }
 
-fn format_operation_result(operation: &LayoutOperation, result: &LayoutOperationResult) -> String {
+struct OperationStatus {
+    message: String,
+    tone: StatusTone,
+}
+
+fn format_operation_result(
+    operation: &LayoutOperation,
+    result: &LayoutOperationResult,
+) -> OperationStatus {
     match result {
-        Err(failure) => format!("{} failed: {}", operation_label(operation), failure.message),
+        Err(failure) => OperationStatus {
+            message: format!("{} failed: {}", operation_label(operation), failure.message),
+            tone: StatusTone::Error,
+        },
         Ok(success) => format_success(success),
     }
 }
@@ -322,7 +362,7 @@ fn operation_label(operation: &LayoutOperation) -> &'static str {
     }
 }
 
-fn format_success(success: &LayoutOperationSuccess) -> String {
+fn format_success(success: &LayoutOperationSuccess) -> OperationStatus {
     match success {
         LayoutOperationSuccess::ProfileCreated { warnings, .. } => {
             with_warnings("Profile saved.", warnings)
@@ -330,44 +370,125 @@ fn format_success(success: &LayoutOperationSuccess) -> String {
         LayoutOperationSuccess::ProfileUpdated { warnings, .. } => {
             with_warnings("Profile updated.", warnings)
         }
-        LayoutOperationSuccess::RestoreCompleted { report } => {
-            let message = format!(
-                "Restore finished: {} window(s) restored, {} skipped.",
-                report.restored_windows,
-                report.skipped_windows.len() + report.indeterminate_windows.len()
-            );
-            with_warnings(&message, &report.warnings)
-        }
-        LayoutOperationSuccess::ProfileDeleted { .. } => "Profile deleted.".into(),
+        LayoutOperationSuccess::RestoreCompleted { report } => format_restore_status(report),
+        LayoutOperationSuccess::ProfileDeleted { .. } => neutral("Profile deleted."),
         LayoutOperationSuccess::ArmChanged {
             profile_id: Some(_),
-        } => "Automatic restore armed.".into(),
+        } => neutral("Automatic restore armed."),
         LayoutOperationSuccess::ArmChanged { profile_id: None } => {
-            "Automatic restore disarmed.".into()
+            neutral("Automatic restore disarmed.")
         }
-        LayoutOperationSuccess::ProfilesRefreshed => "Profiles refreshed.".into(),
-        LayoutOperationSuccess::TopologyChangeQueued => "Display change queued.".into(),
+        LayoutOperationSuccess::ProfilesRefreshed => neutral("Profiles refreshed."),
+        LayoutOperationSuccess::TopologyChangeQueued => neutral("Display change queued."),
         LayoutOperationSuccess::ExperimentalDpiChanged { enabled: true } => {
-            "Experimental DPI restoration enabled.".into()
+            neutral("Experimental DPI restoration enabled.")
         }
         LayoutOperationSuccess::ExperimentalDpiChanged { enabled: false } => {
-            "Experimental DPI restoration disabled.".into()
+            neutral("Experimental DPI restoration disabled.")
         }
         LayoutOperationSuccess::WaitingForMonitors { missing } => {
-            format!("Waiting for {missing} missing monitor(s).")
+            warning(format!("Waiting for {missing} missing monitor(s)."))
         }
-        LayoutOperationSuccess::Skipped { reason }
-        | LayoutOperationSuccess::NoChange { reason } => reason.clone(),
-        LayoutOperationSuccess::Shutdown => "Layout service stopped.".into(),
+        LayoutOperationSuccess::Skipped { reason } => warning(reason.clone()),
+        LayoutOperationSuccess::NoChange { reason } => neutral(reason.clone()),
+        LayoutOperationSuccess::Shutdown => neutral("Layout service stopped."),
     }
 }
 
-fn with_warnings(message: &str, warnings: &[String]) -> String {
-    if warnings.is_empty() {
-        message.into()
-    } else {
-        format!("{message} Warning: {}", warnings.join("; "))
+fn neutral(message: impl Into<String>) -> OperationStatus {
+    OperationStatus {
+        message: message.into(),
+        tone: StatusTone::Neutral,
     }
+}
+
+fn warning(message: impl Into<String>) -> OperationStatus {
+    OperationStatus {
+        message: message.into(),
+        tone: StatusTone::Warning,
+    }
+}
+
+fn with_warnings(message: &str, warnings: &[String]) -> OperationStatus {
+    if warnings.is_empty() {
+        neutral(message)
+    } else {
+        warning(format!("{message} Warning: {}", warnings.join("; ")))
+    }
+}
+
+fn format_restore_status(report: &RestoreReport) -> OperationStatus {
+    let (topology, topology_tone) = format_topology_outcome(&report.topology);
+    let (dpi, dpi_tone) = format_dpi_outcome(&report.dpi);
+    let mut message = format!(
+        "Restore finished. Topology: {topology}. DPI: {dpi}. Windows: {} restored, {} skipped, {} indeterminate.",
+        report.restored_windows,
+        report.skipped_windows.len(),
+        report.indeterminate_windows.len()
+    );
+
+    append_window_reasons(&mut message, "Skipped windows", &report.skipped_windows);
+    append_window_reasons(
+        &mut message,
+        "Indeterminate windows",
+        &report.indeterminate_windows,
+    );
+    if !report.warnings.is_empty() {
+        message.push_str(" Warnings: ");
+        message.push_str(&report.warnings.join("; "));
+        message.push('.');
+    }
+
+    let degraded_windows = !report.skipped_windows.is_empty()
+        || !report.indeterminate_windows.is_empty()
+        || !report.warnings.is_empty();
+    let tone = topology_tone
+        .combine(dpi_tone)
+        .combine(if degraded_windows {
+            StatusTone::Warning
+        } else {
+            StatusTone::Neutral
+        });
+
+    OperationStatus { message, tone }
+}
+
+fn format_topology_outcome(outcome: &TopologyOutcome) -> (String, StatusTone) {
+    match outcome {
+        TopologyOutcome::NotRequested => ("not requested".into(), StatusTone::Neutral),
+        TopologyOutcome::AlreadyMatching => ("already matching".into(), StatusTone::Neutral),
+        TopologyOutcome::Applied => ("applied".into(), StatusTone::Neutral),
+        TopologyOutcome::RolledBack => ("rolled back".into(), StatusTone::Error),
+        TopologyOutcome::Skipped(reason) => (format!("skipped — {reason}"), StatusTone::Warning),
+        TopologyOutcome::Failed(reason) => (format!("failed — {reason}"), StatusTone::Error),
+    }
+}
+
+fn format_dpi_outcome(outcome: &DpiOutcome) -> (String, StatusTone) {
+    match outcome {
+        DpiOutcome::NotRequested => ("not requested".into(), StatusTone::Neutral),
+        DpiOutcome::Applied => ("applied".into(), StatusTone::Neutral),
+        DpiOutcome::Skipped(reason) => (format!("skipped — {reason}"), StatusTone::Warning),
+        DpiOutcome::Failed(reason) => (format!("failed — {reason}"), StatusTone::Warning),
+    }
+}
+
+fn append_window_reasons(message: &mut String, label: &str, windows: &[SkippedWindow]) {
+    if windows.is_empty() {
+        return;
+    }
+    let reasons = windows
+        .iter()
+        .map(|window| {
+            if window.identity.title.is_empty() {
+                window.reason.clone()
+            } else {
+                format!("{}: {}", window.identity.title, window.reason)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    message.push_str(&format!(" {label}: {reasons}."));
 }
 
 pub(crate) struct LayoutsTab {
@@ -401,7 +522,7 @@ impl LayoutsTab {
         let creating = self.model.is_creating();
         let scope = self.model.create_scope();
         let status = self.model.status_message().map(str::to_owned);
-        let status_is_error = self.model.status_is_error();
+        let status_tone = self.model.status_tone();
 
         let mut content = div()
             .flex()
@@ -434,7 +555,11 @@ impl LayoutsTab {
                         "New profile",
                         !busy && !creating,
                         None,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
+                            let name = this.layouts.model.create_name().to_owned();
+                            this.layouts
+                                .name_input
+                                .update(cx, |input, cx| input.set_value(&name, window, cx));
                             this.layouts.model.begin_create();
                             cx.notify();
                         }),
@@ -513,7 +638,7 @@ impl LayoutsTab {
                                 "Save",
                                 !busy,
                                 None,
-                                cx.listener(|this, _, window, cx| {
+                                cx.listener(|this, _, _, cx| {
                                     let name = this.layouts.name_input.read(cx).value().to_string();
                                     this.layouts.model.set_create_name(name);
                                     match this
@@ -521,10 +646,7 @@ impl LayoutsTab {
                                         .model
                                         .save_create(this.settings.experimental_dpi_restore)
                                     {
-                                        Ok(command) => {
-                                            this.send_layout_command(command);
-                                            this.layouts.reset_create_form(window, cx);
-                                        }
+                                        Ok(command) => this.send_layout_command(command),
                                         Err(error) => {
                                             this.layouts.model.set_local_error(error.message);
                                         }
@@ -677,16 +799,16 @@ impl LayoutsTab {
                 .p_2()
                 .rounded_sm()
                 .border_1()
-                .border_color(if status_is_error {
-                    HideIconsTheme::primary()
-                } else {
-                    HideIconsTheme::border()
+                .border_color(match status_tone {
+                    StatusTone::Error => HideIconsTheme::danger(),
+                    StatusTone::Warning => HideIconsTheme::warning(),
+                    StatusTone::Neutral => HideIconsTheme::border(),
                 })
                 .text_sm()
-                .text_color(if status_is_error {
-                    HideIconsTheme::primary()
-                } else {
-                    HideIconsTheme::text_secondary()
+                .text_color(match status_tone {
+                    StatusTone::Error => HideIconsTheme::danger(),
+                    StatusTone::Warning => HideIconsTheme::warning(),
+                    StatusTone::Neutral => HideIconsTheme::text_secondary(),
                 })
                 .child(message)
         }))
