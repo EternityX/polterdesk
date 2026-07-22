@@ -683,7 +683,15 @@ where
                                 self.automatic_restore_maximized_windows,
                                 command_context,
                             ) {
-                                Interruptible::Complete(result) => result,
+                                Interruptible::Complete(result) => {
+                                    observation_invalidated = matches!(
+                                        &result,
+                                        Ok(LayoutOperationSuccess::RestoreCompleted { report })
+                                            if report.topology_mutation
+                                                == TopologyMutationProvenance::AttemptedOrUnknown
+                                    );
+                                    result
+                                }
                                 Interruptible::Cancelled(result, cancellation) => {
                                     observation_invalidated = cancellation.observation_invalidated;
                                     result

@@ -2257,6 +2257,206 @@ fn layout_service_failed_after_apply_restore_requires_fresh_topology_observation
 }
 
 #[test]
+fn layout_service_completed_automatic_mutation_requires_fresh_topology_observation() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = AdvancingClock::default();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..6).map(|_| Ok(vec![monitor("A")])));
+        state
+            .restores
+            .push_back(failed_after_apply_display_restore());
+    }
+
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("a".into()),
+        ..LayoutProfileStore::default()
+    };
+    store
+        .profiles
+        .push(profile("a", ProfileScope::DisplaysOnly, saved));
+    let (event_tx, event_rx) = mpsc::channel();
+    let worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        clock.clone(),
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+    );
+    let service = spawn_layout_worker(worker).expect("spawn layout worker");
+
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles[0].restore_availability == ProfileRestoreAvailability::Ready
+        )
+    });
+    service.send(LayoutCommand::TopologyChanged).unwrap();
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if matches!(
+                    profiles[0].restore_availability,
+                    ProfileRestoreAvailability::Unavailable { .. }
+                )
+        )
+    });
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::TopologyChanged,
+                ..
+            }
+        )
+    });
+
+    clock.advance(Duration::from_millis(1500));
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: true })
+        .unwrap();
+    let automatic_result = recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: true,
+                },
+                ..
+            } if profile_id == "a"
+        )
+    });
+    assert!(
+        matches!(
+            &automatic_result,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::RestoreCompleted { report }),
+                ..
+            } if matches!(report.topology, TopologyOutcome::Failed(_))
+                && report.topology_mutation
+                    == TopologyMutationProvenance::AttemptedOrUnknown
+        ),
+        "automatic restore must expose its failed mutation attempt, got {automatic_result:?}"
+    );
+
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: false })
+        .unwrap();
+    let mut events_before_barrier = Vec::new();
+    loop {
+        let event = event_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("receive policy barrier event");
+        if matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::SetExperimentalDpi { enabled: false },
+                ..
+            }
+        ) {
+            break;
+        }
+        events_before_barrier.push(event);
+    }
+    assert!(
+        events_before_barrier.iter().all(|event| !matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles[0].restore_availability == ProfileRestoreAvailability::Ready
+        )),
+        "failed automatic mutation must not republish the pre-apply Ready state"
+    );
+
+    service.send(LayoutCommand::TopologyChanged).unwrap();
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::TopologyChanged,
+                ..
+            }
+        )
+    });
+    clock.advance(Duration::from_millis(1500));
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: true })
+        .unwrap();
+    let fresh_result = recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: true,
+                },
+                ..
+            } if profile_id == "a"
+        )
+    });
+    assert!(
+        matches!(
+            &fresh_result,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::NoChange { reason }),
+                ..
+            } if reason.contains("already canonically matches")
+        ),
+        "fresh topology observation must be processed before Ready, got {fresh_result:?}"
+    );
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles[0].restore_availability == ProfileRestoreAvailability::Ready
+        )
+    });
+    service.shutdown_and_join().expect("shutdown layout worker");
+
+    assert_eq!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("display.restore"))
+            .count(),
+        1,
+        "the fresh already-matching observation must not restore again"
+    );
+}
+
+#[test]
 fn layout_service_events_cross_app_event_boundary_and_state_holds_only_a_sender() {
     let layout_event = LayoutEvent::OperationStarted {
         operation: LayoutOperation::RefreshProfiles,
