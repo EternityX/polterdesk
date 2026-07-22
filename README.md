@@ -122,7 +122,7 @@ it never changes a display or window itself.
 
 ### Prerequisites
 
-- Rust stable (>= 1.85) with `x86_64-pc-windows-msvc` target
+- Rust stable (>= 1.88) with `x86_64-pc-windows-msvc` target
 - Visual Studio Build Tools 2022 (MSVC v143)
 - Windows SDK 10.0.22621.0+
 

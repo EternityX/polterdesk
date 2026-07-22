@@ -54,6 +54,9 @@ struct FakeDisplayState {
     captures: VecDeque<Result<DisplayCapture, DisplayError>>,
     current_monitors: VecDeque<Result<Vec<MonitorFingerprint>, DisplayError>>,
     restores: VecDeque<RestoreReport>,
+    clock: Option<ManualClock>,
+    capture_latency: Duration,
+    monitor_latency: Duration,
 }
 
 #[derive(Clone, Default)]
@@ -66,21 +69,35 @@ impl DisplayBackend for FakeDisplay {
             .calls
             .push(format!("display.capture:{experimental_dpi}"));
         state.call_threads.push(std::thread::current().id());
-        state
+        let result = state
             .captures
             .pop_front()
-            .unwrap_or_else(|| Err(DisplayError::Platform("unexpected capture".into())))
+            .unwrap_or_else(|| Err(DisplayError::Platform("unexpected capture".into())));
+        let clock = state.clock.clone();
+        let latency = state.capture_latency;
+        drop(state);
+        if let Some(clock) = clock {
+            clock.advance(latency);
+        }
+        result
     }
 
     fn current_monitors(&mut self) -> Result<Vec<MonitorFingerprint>, DisplayError> {
         let mut state = self.0.lock().expect("fake display state");
         state.calls.push("display.current_monitors".into());
         state.call_threads.push(std::thread::current().id());
-        state.current_monitors.pop_front().unwrap_or_else(|| {
+        let result = state.current_monitors.pop_front().unwrap_or_else(|| {
             Err(DisplayError::Platform(
                 "unexpected current monitor query".into(),
             ))
-        })
+        });
+        let clock = state.clock.clone();
+        let latency = state.monitor_latency;
+        drop(state);
+        if let Some(clock) = clock {
+            clock.advance(latency);
+        }
+        result
     }
 
     fn restore(&mut self, _saved: &DisplaySnapshot, experimental_dpi: bool) -> RestoreReport {
@@ -609,6 +626,66 @@ fn layout_service_auto_restore_uses_fake_clock_debounce_stability_and_self_suppr
             result: Ok(LayoutOperationSuccess::NoChange { reason }),
         } if reason.contains("self-generated")
     )));
+}
+
+#[test]
+fn layout_service_stability_interval_starts_after_slow_topology_reads_finish() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = ManualClock::default();
+    let (_events, emit) = event_log();
+    let saved = topology(vec![entry("A", 0, true)]);
+    {
+        let mut state = display.0.lock().unwrap();
+        state.clock = Some(clock.clone());
+        state.capture_latency = Duration::from_millis(250);
+        state.monitor_latency = Duration::from_millis(250);
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend([Ok(vec![monitor("A")]), Ok(vec![monitor("A")])]);
+    }
+    let mut store = LayoutProfileStore::default();
+    store
+        .profiles
+        .push(profile("display", ProfileScope::DisplaysOnly, saved));
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        clock.clone(),
+        emit,
+    );
+
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    assert_eq!(
+        display.0.lock().unwrap().calls,
+        vec!["display.capture:false", "display.current_monitors"]
+    );
+
+    // Both reads consumed 500 ms. The stability delay must begin now, not at the
+    // timestamp captured before those reads started.
+    worker.poll_automatic();
+    assert_eq!(
+        display.0.lock().unwrap().calls,
+        vec!["display.capture:false", "display.current_monitors"]
+    );
+
+    clock.advance(Duration::from_millis(500));
+    worker.poll_automatic();
+    assert_eq!(display.0.lock().unwrap().calls.len(), 4);
 }
 
 #[test]

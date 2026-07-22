@@ -397,9 +397,10 @@ where
                 return;
             }
         };
+        let observed_at = self.clock.monotonic();
         let TopologyObservation::Stable(observed) =
             self.coordinator
-                .record_read(now, capture.snapshot, connected_monitors)
+                .record_read(observed_at, capture.snapshot, connected_monitors)
         else {
             return;
         };
@@ -431,7 +432,7 @@ where
                     None => Err(LayoutOperationFailure::new(
                         "armed display profile has no display snapshot",
                     )),
-                    Some(saved) => match self.coordinator.evaluate(now, &observed, saved) {
+                    Some(saved) => match self.coordinator.evaluate(observed_at, &observed, saved) {
                         AutoRestoreDecision::Restore => self.restore_profile_command(
                             &profile.id,
                             self.automatic_experimental_dpi,

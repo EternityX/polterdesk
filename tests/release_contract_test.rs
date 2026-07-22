@@ -74,6 +74,27 @@ fn ci_runs_the_pure_unit_test_aggregator() {
 }
 
 #[test]
+fn documented_msrv_is_declared_and_enforced_by_ci() {
+    let manifest = include_str!("../Cargo.toml");
+    let readme = include_str!("../README.md");
+    let workflow = include_str!("../.github/workflows/ci.yml");
+
+    assert!(
+        manifest.contains("rust-version = \"1.88\""),
+        "Cargo.toml must declare the supported Rust 1.88 floor"
+    );
+    assert!(
+        readme.contains("Rust stable (>= 1.88)"),
+        "README must state the same Rust floor as Cargo.toml"
+    );
+    assert!(
+        workflow.contains("dtolnay/rust-toolchain@1.88.0")
+            && workflow.contains("cargo check --locked"),
+        "CI must compile the locked graph with the documented minimum toolchain"
+    );
+}
+
+#[test]
 fn ignored_tests_cannot_reach_live_restore_entry_points() {
     const FORBIDDEN: &[&str] = &[
         ".restore(",
