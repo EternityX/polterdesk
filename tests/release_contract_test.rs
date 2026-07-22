@@ -136,3 +136,18 @@ fn ignored_tests_cannot_reach_live_restore_entry_points() {
         "the complete ignored-test set was audited"
     );
 }
+
+#[test]
+fn layouts_status_precedes_controls_and_only_profile_rows_scroll() {
+    let layouts = include_str!("../src/ui/layouts_tab.rs");
+    let settings = include_str!("../src/ui/settings_window.rs");
+    let status = layouts.find("layout-operation-status").unwrap();
+    let heading = layouts.find("new-layout-profile").unwrap();
+    let list = layouts.find("saved-layouts-list").unwrap();
+
+    assert!(status < heading && heading < list);
+    let list_region = &layouts[list..];
+    assert!(list_region.contains("overflow_y_scrollbar"));
+    assert!(settings.contains("SettingsTab::Layouts"));
+    assert!(settings.contains("overflow_hidden"));
+}

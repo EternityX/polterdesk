@@ -651,15 +651,27 @@ impl Render for SettingsView {
             .unwrap_or(0);
 
         let tab_content = match self.active_tab {
-            SettingsTab::Icons => self.render_icons_tab(cx),
-            SettingsTab::Taskbar => self.render_taskbar_tab(cx),
-            SettingsTab::System => self.render_system_tab(cx),
+            SettingsTab::Icons => self.render_icons_tab(cx).into_any_element(),
+            SettingsTab::Taskbar => self.render_taskbar_tab(cx).into_any_element(),
+            SettingsTab::System => self.render_system_tab(cx).into_any_element(),
             SettingsTab::Layouts => self.layouts.render(
                 self.settings.experimental_dpi_restore,
                 self.settings.restore_maximized_windows,
                 cx,
             ),
-            SettingsTab::About => self.render_about_tab(cx),
+            SettingsTab::About => self.render_about_tab(cx).into_any_element(),
+        };
+        let settings_content = div().id("settings-content").flex_1().min_h(px(0.0)).p_4();
+        let settings_content = if self.active_tab == SettingsTab::Layouts {
+            settings_content
+                .overflow_hidden()
+                .child(tab_content)
+                .into_any_element()
+        } else {
+            settings_content
+                .overflow_y_scrollbar()
+                .child(tab_content)
+                .into_any_element()
         };
 
         div()
@@ -710,14 +722,7 @@ impl Render for SettingsView {
                 ),
             )
             // Scrollable content area
-            .child(
-                div()
-                    .id("settings-content")
-                    .flex_1()
-                    .p_4()
-                    .overflow_y_scrollbar()
-                    .child(tab_content),
-            )
+            .child(settings_content)
             // Version number (absolute bottom-right)
             .child(
                 div()

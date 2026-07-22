@@ -11,6 +11,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{Input, InputState};
 use gpui_component::radio::RadioGroup;
+use gpui_component::scroll::ScrollableElement;
 use std::time::Duration;
 
 const AUTOMATIC_NO_CHANGE_NOTICE_DURATION: Duration = Duration::from_secs(4);
@@ -596,7 +597,7 @@ impl LayoutsTab {
         experimental_dpi_restore: bool,
         restore_maximized_windows: bool,
         cx: &mut Context<SettingsView>,
-    ) -> Div {
+    ) -> AnyElement {
         let busy = self.model.is_busy();
         let profiles = self.model.profiles().to_vec();
         let creating = self.model.is_creating();
@@ -605,9 +606,31 @@ impl LayoutsTab {
         let status_tone = self.model.status_tone();
 
         let mut content = div()
+            .id("layouts-root")
+            .size_full()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap_4()
+            .children(status.map(|message| {
+                div()
+                    .id("layout-operation-status")
+                    .p_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(match status_tone {
+                        StatusTone::Error => HideIconsTheme::danger(),
+                        StatusTone::Warning => HideIconsTheme::warning(),
+                        StatusTone::Neutral => HideIconsTheme::border(),
+                    })
+                    .text_sm()
+                    .text_color(match status_tone {
+                        StatusTone::Error => HideIconsTheme::danger(),
+                        StatusTone::Warning => HideIconsTheme::warning(),
+                        StatusTone::Neutral => HideIconsTheme::text_secondary(),
+                    })
+                    .child(message)
+            }))
             .child(
                 div()
                     .flex()
@@ -770,8 +793,18 @@ impl LayoutsTab {
             );
         }
 
+        let mut profile_list = div()
+            .id("saved-layouts-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .pr_1()
+            .flex()
+            .flex_col()
+            .gap_3();
+
         if profiles.is_empty() {
-            content = content.child(
+            profile_list = profile_list.child(
                 div()
                     .p_4()
                     .rounded_sm()
@@ -784,7 +817,7 @@ impl LayoutsTab {
                     ),
             );
         } else {
-            content = content.children(profiles.into_iter().map(|profile| {
+            profile_list = profile_list.children(profiles.into_iter().map(|profile| {
                 let profile_id = profile.summary.id.clone();
                 let restore = self.model.action_state(&profile_id, LayoutAction::Restore);
                 let update = self.model.action_state(&profile_id, LayoutAction::Update);
@@ -896,24 +929,7 @@ impl LayoutsTab {
             }));
         }
 
-        content.children(status.map(|message| {
-            div()
-                .p_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(match status_tone {
-                    StatusTone::Error => HideIconsTheme::danger(),
-                    StatusTone::Warning => HideIconsTheme::warning(),
-                    StatusTone::Neutral => HideIconsTheme::border(),
-                })
-                .text_sm()
-                .text_color(match status_tone {
-                    StatusTone::Error => HideIconsTheme::danger(),
-                    StatusTone::Warning => HideIconsTheme::warning(),
-                    StatusTone::Neutral => HideIconsTheme::text_secondary(),
-                })
-                .child(message)
-        }))
+        content.child(profile_list).into_any_element()
     }
 }
 
