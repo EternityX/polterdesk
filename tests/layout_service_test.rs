@@ -6,8 +6,8 @@ use polterdesk::layout::service::{
 use polterdesk::layout::windows::{WindowBackend, WindowError, WindowRestorePolicy};
 use polterdesk::layout::{
     DisplayEntry, DisplaySnapshot, DpiOutcome, LayoutProfile, LayoutProfileStore,
-    MonitorFingerprint, ProfileScope, Rect, RestoreReport, TopologyOutcome, WindowGeometry,
-    WindowIdentity, WindowSnapshot,
+    MonitorFingerprint, ProfileScope, Rect, RestoreReport, TopologyMutationProvenance,
+    TopologyOutcome, WindowGeometry, WindowIdentity, WindowSnapshot,
 };
 use polterdesk::{
     app_state::{AppEvent, AppState},
@@ -328,7 +328,18 @@ fn profile(id: &str, scope: ProfileScope, displays: DisplaySnapshot) -> LayoutPr
 fn successful_display_restore() -> RestoreReport {
     RestoreReport {
         topology: TopologyOutcome::Applied,
+        topology_mutation: TopologyMutationProvenance::AttemptedOrUnknown,
         dpi: DpiOutcome::Applied,
+        ..RestoreReport::default()
+    }
+}
+
+fn failed_after_apply_display_restore() -> RestoreReport {
+    RestoreReport {
+        topology: TopologyOutcome::Failed(
+            "verification mismatch; rollback verification failed".into(),
+        ),
+        topology_mutation: TopologyMutationProvenance::AttemptedOrUnknown,
         ..RestoreReport::default()
     }
 }
@@ -1979,6 +1990,269 @@ fn layout_service_partial_automatic_restore_preserves_newer_manual_suppression()
             .count(),
         2,
         "only the partial automatic A and manual B restores should mutate displays"
+    );
+}
+
+#[test]
+fn layout_service_failed_after_apply_restore_requires_fresh_topology_observation() {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let clock = AdvancingClock::default();
+    let saved_a = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    let mut saved_b = saved_a.clone();
+    saved_b.entries[0].refresh_rate_millihz = 75_000;
+    let (capture_started_tx, capture_started_rx) = mpsc::sync_channel(1);
+    let capture_released = Arc::new((Mutex::new(false), Condvar::new()));
+
+    {
+        let mut state = display.0.lock().unwrap();
+        state.captures.extend([
+            Ok(DisplayCapture {
+                snapshot: displaced.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: displaced,
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_a.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_a.clone(),
+                warnings: Vec::new(),
+            }),
+            Ok(DisplayCapture {
+                snapshot: saved_a.clone(),
+                warnings: Vec::new(),
+            }),
+        ]);
+        state
+            .current_monitors
+            .extend((0..7).map(|_| Ok(vec![monitor("A")])));
+        state.restores.extend([
+            successful_display_restore(),
+            failed_after_apply_display_restore(),
+        ]);
+        state.capture_block = Some(CaptureBlock {
+            call_number: 3,
+            started: capture_started_tx,
+            released: capture_released.clone(),
+        });
+    }
+
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("a".into()),
+        ..LayoutProfileStore::default()
+    };
+    store
+        .profiles
+        .push(profile("a", ProfileScope::DisplaysOnly, saved_a));
+    store
+        .profiles
+        .push(profile("b", ProfileScope::DisplaysOnly, saved_b));
+    let (event_tx, event_rx) = mpsc::channel();
+    let worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display.clone(),
+        FakeWindow::default(),
+        clock.clone(),
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+    );
+    let service = spawn_layout_worker(worker).expect("spawn layout worker");
+
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles.iter().all(|profile| {
+                    profile.restore_availability == ProfileRestoreAvailability::Ready
+                })
+        )
+    });
+    service.send(LayoutCommand::TopologyChanged).unwrap();
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles.iter().all(|profile| matches!(
+                    profile.restore_availability,
+                    ProfileRestoreAvailability::Unavailable { .. }
+                ))
+        )
+    });
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::TopologyChanged,
+                ..
+            }
+        )
+    });
+
+    clock.advance(Duration::from_millis(1500));
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: true })
+        .unwrap();
+    capture_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("automatic first settle capture should block after display apply");
+    service
+        .send(LayoutCommand::RestoreProfile {
+            profile_id: "b".into(),
+            experimental_dpi: false,
+            restore_maximized_windows: false,
+        })
+        .unwrap();
+    {
+        let (released, wake) = &*capture_released;
+        *released.lock().expect("capture release state") = true;
+        wake.notify_all();
+    }
+
+    let manual_result = recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: false,
+                },
+                ..
+            } if profile_id == "b"
+        )
+    });
+    assert!(
+        matches!(
+            &manual_result,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::RestoreCompleted { report }),
+                ..
+            } if matches!(report.topology, TopologyOutcome::Failed(_))
+                && report.topology_mutation
+                    == TopologyMutationProvenance::AttemptedOrUnknown
+        ),
+        "manual B must report a failed restore after mutation was attempted, got {manual_result:?}"
+    );
+    let automatic_result = recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: true,
+                },
+                ..
+            } if profile_id == "a"
+        )
+    });
+    assert!(
+        matches!(
+            &automatic_result,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::RestoreCompleted { report }),
+                ..
+            } if matches!(report.topology, TopologyOutcome::Applied)
+                && report.warnings.iter().any(|warning| warning.contains("cancelled"))
+        ),
+        "automatic A must report its partial display apply, got {automatic_result:?}"
+    );
+
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: false })
+        .unwrap();
+    let mut events_before_barrier = Vec::new();
+    loop {
+        let event = event_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("receive policy barrier event");
+        if matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::SetExperimentalDpi { enabled: false },
+                ..
+            }
+        ) {
+            break;
+        }
+        events_before_barrier.push(event);
+    }
+    assert!(
+        events_before_barrier.iter().all(|event| !matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles.iter().all(|profile| {
+                    profile.restore_availability == ProfileRestoreAvailability::Ready
+                })
+        )),
+        "failed-after-apply B must not republish the pre-command Ready state"
+    );
+
+    service.send(LayoutCommand::TopologyChanged).unwrap();
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::TopologyChanged,
+                ..
+            }
+        )
+    });
+    clock.advance(Duration::from_millis(1500));
+    service
+        .send(LayoutCommand::SetExperimentalDpi { enabled: true })
+        .unwrap();
+
+    let fresh_result = recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    profile_id,
+                    automatic: true,
+                },
+                ..
+            } if profile_id == "a"
+        )
+    });
+    assert!(
+        matches!(
+            &fresh_result,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::NoChange { reason }),
+                ..
+            } if reason.contains("already canonically matches")
+        ),
+        "fresh A observation must not consume stale-A suppression, got {fresh_result:?}"
+    );
+    recv_layout_event(&event_rx, |event| {
+        matches!(
+            event,
+            LayoutEvent::ProfilesChanged { profiles, .. }
+                if profiles.iter().all(|profile| {
+                    profile.restore_availability == ProfileRestoreAvailability::Ready
+                })
+        )
+    });
+    service.shutdown_and_join().expect("shutdown layout worker");
+
+    assert_eq!(
+        display
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("display.restore"))
+            .count(),
+        2,
+        "fresh observation must not perform a third display restore"
     );
 }
 

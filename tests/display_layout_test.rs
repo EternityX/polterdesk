@@ -8,7 +8,7 @@ use polterdesk::layout::display::{
 };
 use polterdesk::layout::{
     match_monitors, validate_extended_layout, DisplayEntry, DisplaySnapshot, MonitorFingerprint,
-    Rect, TopologyOutcome,
+    Rect, TopologyMutationProvenance, TopologyOutcome,
 };
 use std::collections::VecDeque;
 use windows::Win32::Devices::Display::{
@@ -537,6 +537,10 @@ fn display_restore_exact_noop_does_not_validate_or_apply() {
     let report = restore_display_topology(&mut io, &saved);
 
     assert_eq!(report.topology, TopologyOutcome::AlreadyMatching);
+    assert_eq!(
+        report.topology_mutation,
+        TopologyMutationProvenance::ProvenUnchanged
+    );
     assert_eq!(io.events, ["capture_rollback"]);
 }
 
@@ -600,6 +604,10 @@ fn display_restore_records_post_apply_and_rollback_failures() {
     let TopologyOutcome::Failed(message) = report.topology else {
         panic!("expected failed outcome");
     };
+    assert_eq!(
+        report.topology_mutation,
+        TopologyMutationProvenance::AttemptedOrUnknown
+    );
     assert!(message.contains("verification mismatch"));
     assert!(message.contains("rollback rejected"));
 }
@@ -667,6 +675,10 @@ fn display_restore_reports_when_all_candidates_fail_validation() {
     let TopologyOutcome::Failed(message) = report.topology else {
         panic!("expected failed outcome");
     };
+    assert_eq!(
+        report.topology_mutation,
+        TopologyMutationProvenance::ProvenUnchanged
+    );
     assert!(message.contains("all 2 display path candidates failed validation"));
     assert!(!io.events.contains(&"apply"));
 }
@@ -738,8 +750,12 @@ fn display_restore_covers_preapply_failure_branches_without_later_calls() {
     let mut apply_failure = restore_io(&saved, rollback);
     apply_failure.apply_result = Err(DisplayError::Platform("apply rejected".into()));
     assert!(matches!(
-        restore_display_topology(&mut apply_failure, &saved).topology,
-        TopologyOutcome::Failed(_)
+        restore_display_topology(&mut apply_failure, &saved),
+        polterdesk::layout::RestoreReport {
+            topology: TopologyOutcome::Failed(_),
+            topology_mutation: TopologyMutationProvenance::AttemptedOrUnknown,
+            ..
+        }
     ));
     assert_eq!(
         apply_failure.events,

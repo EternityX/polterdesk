@@ -8,7 +8,7 @@ use super::matching::{match_monitors, MonitorMatchError};
 use super::windows::{WindowBackend, WindowRestorePolicy, WindowsWindowBackend};
 use super::{
     DisplaySnapshot, LayoutProfile, LayoutProfileStore, ProfileScope, ProfileSummary,
-    RestoreReport, TopologyOutcome,
+    RestoreReport, TopologyMutationProvenance, TopologyOutcome,
 };
 use std::io;
 use std::path::PathBuf;
@@ -437,10 +437,7 @@ where
             // leave the stable monitor observation trustworthy.
             observation_invalidated: matches!(operation, LayoutOperation::TopologyChanged)
                 || restore_report.is_some_and(|report| {
-                    matches!(
-                        report.topology,
-                        TopologyOutcome::Applied | TopologyOutcome::RolledBack
-                    )
+                    report.topology_mutation == TopologyMutationProvenance::AttemptedOrUnknown
                 }),
             newer_display_apply_owns_suppression,
         };

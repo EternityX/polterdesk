@@ -184,6 +184,17 @@ pub enum DpiOutcome {
     Failed(String),
 }
 
+/// Whether a display-topology apply may have reached the operating system.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyMutationProvenance {
+    /// No apply call was made, so the previously observed topology remains trustworthy.
+    #[default]
+    ProvenUnchanged,
+    /// An apply call was made; failure or rollback may have left the topology changed or unknown.
+    AttemptedOrUnknown,
+}
+
 /// Explanation for a window that was deliberately not restored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedWindow {
@@ -195,6 +206,8 @@ pub struct SkippedWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {
     pub topology: TopologyOutcome,
+    #[serde(default)]
+    pub topology_mutation: TopologyMutationProvenance,
     pub dpi: DpiOutcome,
     #[serde(default)]
     pub restored_windows: usize,
@@ -211,6 +224,7 @@ impl Default for RestoreReport {
     fn default() -> Self {
         Self {
             topology: TopologyOutcome::NotRequested,
+            topology_mutation: TopologyMutationProvenance::ProvenUnchanged,
             dpi: DpiOutcome::NotRequested,
             restored_windows: 0,
             skipped_windows: Vec::new(),

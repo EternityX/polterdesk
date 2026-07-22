@@ -3,7 +3,8 @@
 use super::dpi::{capture_dpi_relative_step, restore_saved_dpi_step, WindowsDpiBackend};
 use super::{
     match_monitors, validate_extended_layout, DisplayEntry, DisplaySnapshot, LayoutValidationError,
-    MonitorFingerprint, MonitorMatchError, RestoreReport, TopologyOutcome,
+    MonitorFingerprint, MonitorMatchError, RestoreReport, TopologyMutationProvenance,
+    TopologyOutcome,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -500,6 +501,7 @@ pub fn restore_display_topology<B: DisplayConfigIo>(
         ));
         return report;
     };
+    report.topology_mutation = TopologyMutationProvenance::AttemptedOrUnknown;
     if let Err(error) = backend.apply_and_save(&paths) {
         report.topology = TopologyOutcome::Failed(format!("display apply failed: {error}"));
         return report;
