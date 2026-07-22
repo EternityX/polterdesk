@@ -42,6 +42,11 @@ const SHOW_NO_ACTIVATE: u32 = 4;
 const SHOW_MINIMIZED_NO_ACTIVATE: u32 = 7;
 const SHOW_CURRENT_NO_ACTIVATE: u32 = 8;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowRestorePolicy {
+    pub allow_activating_maximize: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EligibilityFacts {
     pub visible: bool,
@@ -151,6 +156,14 @@ pub fn placement_preserves_focus_and_z(
     after: PlacementSafetySnapshot,
 ) -> bool {
     before == after
+}
+
+pub fn placement_safety_is_acceptable(
+    show_command: u32,
+    before: PlacementSafetySnapshot,
+    after: PlacementSafetySnapshot,
+) -> bool {
+    show_command == MAXIMIZED_SHOW_STATE || placement_preserves_focus_and_z(before, after)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,18 +487,21 @@ fn normalize_show_state(show_state: u32) -> u32 {
     }
 }
 
-/// Choose a documented nonactivating SetWindowPlacement show command. Windows has no distinct
-/// no-activate maximized command, so any non-noop maximized mutation fails closed.
 pub fn placement_show_command(
     saved_show_state: u32,
     current_show_state: u32,
+    policy: WindowRestorePolicy,
 ) -> Result<u32, WindowError> {
     let saved = normalize_show_state(saved_show_state);
     let current = normalize_show_state(current_show_state);
     if saved == MAXIMIZED_SHOW_STATE {
-        return Err(WindowError::AccessDenied(
-            "no documented nonactivating maximized placement command is available".into(),
-        ));
+        return if policy.allow_activating_maximize {
+            Ok(MAXIMIZED_SHOW_STATE)
+        } else {
+            Err(WindowError::AccessDenied(
+                "maximized-state restore requires the opt-in setting because Windows may activate or reorder the window".into(),
+            ))
+        };
     }
     if saved == current {
         return Ok(SHOW_CURRENT_NO_ACTIVATE);
@@ -493,7 +509,7 @@ pub fn placement_show_command(
     match saved {
         NORMAL_SHOW_STATE => Ok(SHOW_NO_ACTIVATE),
         MINIMIZED_SHOW_STATE => Ok(SHOW_MINIMIZED_NO_ACTIVATE),
-        MAXIMIZED_SHOW_STATE => unreachable!("maximized state rejected above"),
+        MAXIMIZED_SHOW_STATE => unreachable!("maximized state handled above"),
         _ => unreachable!("show states are normalized above"),
     }
 }
@@ -565,6 +581,7 @@ pub trait WindowRestoreIo {
 pub fn restore_window_snapshots<B: WindowRestoreIo>(
     backend: &mut B,
     saved: &[WindowSnapshot],
+    policy: WindowRestorePolicy,
 ) -> RestoreReport {
     let mut report = RestoreReport::default();
     let current = match backend.current_windows() {
@@ -656,6 +673,7 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
         let show_command = match placement_show_command(
             saved_window.geometry.show_state,
             current[current_index].show_state,
+            policy,
         ) {
             Ok(command) => command,
             Err(error) => {
@@ -887,7 +905,11 @@ impl WindowBackend for WindowsWindowBackend {
                 return report;
             }
         };
-        restore_window_snapshots(&mut WindowsWindowIo::default(), saved)
+        restore_window_snapshots(
+            &mut WindowsWindowIo::default(),
+            saved,
+            WindowRestorePolicy::default(),
+        )
     }
 }
 
@@ -1006,7 +1028,7 @@ impl WindowRestoreIo for WindowsWindowIo {
             ));
         }
         let safety_after = placement_safety_snapshot(hwnd);
-        if !placement_preserves_focus_and_z(safety_before, safety_after) {
+        if !placement_safety_is_acceptable(show_command, safety_before, safety_after) {
             return Ok(PlacementOutcome::Indeterminate(
                 "placement changed foreground focus or window Z-order".into(),
             ));

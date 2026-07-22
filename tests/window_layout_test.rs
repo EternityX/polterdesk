@@ -1,9 +1,9 @@
 use polterdesk::layout::windows::{
     assign_duplicate_ordinals, capture_window_snapshots, is_shell_or_system_window,
-    is_window_eligible, placement_preserves_focus_and_z, placement_show_command,
-    restore_window_snapshots, revalidated_window_identity_matches, workspace_to_screen,
-    EligibilityFacts, LiveMonitor, LiveWindow, MatchOutcome, PlacementOutcome,
-    PlacementSafetySnapshot, ShellWindowFacts, WindowError, WindowRestoreIo,
+    is_window_eligible, placement_preserves_focus_and_z, placement_safety_is_acceptable,
+    placement_show_command, restore_window_snapshots, revalidated_window_identity_matches,
+    workspace_to_screen, EligibilityFacts, LiveMonitor, LiveWindow, MatchOutcome, PlacementOutcome,
+    PlacementSafetySnapshot, ShellWindowFacts, WindowError, WindowRestoreIo, WindowRestorePolicy,
 };
 use polterdesk::layout::{
     MonitorFingerprint, Rect, WindowGeometry, WindowIdentity, WindowSnapshot,
@@ -513,13 +513,37 @@ fn window_capture_uses_definitive_owning_monitor_with_asymmetric_work_areas() {
 }
 
 #[test]
-fn window_show_command_policy_uses_no_activate_variants_when_available() {
-    assert_eq!(placement_show_command(1, 1).unwrap(), 8); // SW_SHOWNA, no state change
-    assert_eq!(placement_show_command(2, 2).unwrap(), 8);
-    assert!(placement_show_command(3, 3).is_err());
-    assert_eq!(placement_show_command(1, 2).unwrap(), 4); // SW_SHOWNOACTIVATE
-    assert_eq!(placement_show_command(2, 1).unwrap(), 7); // SW_SHOWMINNOACTIVE
-    assert!(placement_show_command(3, 1).is_err());
+fn window_show_command_policy_requires_opt_in_for_activating_maximize() {
+    let safe = WindowRestorePolicy::default();
+    assert_eq!(placement_show_command(1, 1, safe).unwrap(), 8);
+    assert_eq!(placement_show_command(2, 2, safe).unwrap(), 8);
+    assert_eq!(placement_show_command(1, 2, safe).unwrap(), 4);
+    assert_eq!(placement_show_command(2, 1, safe).unwrap(), 7);
+    assert!(placement_show_command(3, 1, safe).is_err());
+
+    let opted_in = WindowRestorePolicy {
+        allow_activating_maximize: true,
+    };
+    assert_eq!(placement_show_command(3, 1, opted_in).unwrap(), 3);
+    assert_eq!(placement_show_command(3, 3, opted_in).unwrap(), 3);
+}
+
+#[test]
+fn activating_maximize_is_the_only_focus_and_z_order_exception() {
+    let before = PlacementSafetySnapshot {
+        foreground_hwnd: 1,
+        previous_hwnd: 2,
+        next_hwnd: 3,
+    };
+    let changed = PlacementSafetySnapshot {
+        foreground_hwnd: 9,
+        previous_hwnd: 8,
+        next_hwnd: 7,
+    };
+
+    assert!(placement_safety_is_acceptable(3, before, changed));
+    assert!(!placement_safety_is_acceptable(8, before, changed));
+    assert!(placement_safety_is_acceptable(8, before, before));
 }
 
 #[test]
@@ -685,12 +709,10 @@ fn window_restore_skips_maximized_mutation_without_nonactivating_command() {
         monitors: vec![target],
         ..Default::default()
     };
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
     assert_eq!(report.restored_windows, 0);
     assert_eq!(report.skipped_windows.len(), 1);
-    assert!(report.skipped_windows[0]
-        .reason
-        .contains("nonactivating maximized"));
+    assert!(report.skipped_windows[0].reason.contains("opt-in setting"));
     assert!(io.placements.is_empty());
 }
 
@@ -722,7 +744,7 @@ fn window_restore_reports_async_timeout_as_indeterminate_even_if_it_applies_late
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 0);
     assert!(report.skipped_windows.is_empty());
@@ -759,7 +781,7 @@ fn window_restore_does_not_count_focus_or_z_order_change_as_success() {
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 0);
     assert!(report.skipped_windows.is_empty());
@@ -795,7 +817,7 @@ fn window_restore_skips_unresponsive_window_before_posting_placement() {
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 0);
     assert_eq!(report.skipped_windows.len(), 1);
@@ -831,7 +853,7 @@ fn window_restore_marks_post_success_identity_change_indeterminate() {
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 0);
     assert!(report.skipped_windows.is_empty());
@@ -867,7 +889,7 @@ fn window_restore_exact_noop_does_not_call_set_window_placement() {
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 1);
     assert!(report.skipped_windows.is_empty());
@@ -901,7 +923,7 @@ fn window_restore_noop_compares_96_dpi_geometry_not_diagnostic_saved_dpi() {
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 1);
     assert!(io.placements.is_empty());
@@ -939,7 +961,11 @@ fn window_restore_skips_missing_ambiguous_and_rejected_moves() {
     let missing = snapshot(missing_identity, &target, 1);
     let ambiguous = snapshot(identity(20, 20, 20, "same"), &target, 1);
     let rejected = snapshot(rejected.identity, &target, 2);
-    let report = restore_window_snapshots(&mut io, &[missing, ambiguous, rejected]);
+    let report = restore_window_snapshots(
+        &mut io,
+        &[missing, ambiguous, rejected],
+        WindowRestorePolicy::default(),
+    );
     assert_eq!(report.restored_windows, 0);
     assert_eq!(report.skipped_windows.len(), 3);
     assert!(
@@ -992,7 +1018,7 @@ fn window_restore_requires_a_unique_target_monitor_fingerprint() {
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &[saved]);
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 0);
     assert_eq!(report.skipped_windows.len(), 1);
@@ -1042,7 +1068,7 @@ fn window_restore_does_not_map_distinct_saved_monitors_to_one_current_monitor() 
         ..Default::default()
     };
 
-    let report = restore_window_snapshots(&mut io, &snapshots);
+    let report = restore_window_snapshots(&mut io, &snapshots, WindowRestorePolicy::default());
 
     assert_eq!(report.restored_windows, 0);
     assert_eq!(report.skipped_windows.len(), 3);
