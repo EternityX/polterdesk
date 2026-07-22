@@ -407,9 +407,7 @@ impl SettingsView {
                                 cx.notify();
                                 return;
                             }
-                            if let Some(binding) =
-                                SettingsView::parse_keystroke(&event.keystroke)
-                            {
+                            if let Some(binding) = SettingsView::parse_keystroke(&event.keystroke) {
                                 this.capturing_taskbar_hotkey = false;
                                 // Validate: must differ from icon hotkey
                                 if this.settings.hotkey.as_ref() == Some(&binding) {
@@ -537,22 +535,24 @@ impl SettingsView {
                         .rounded_sm(),
                 )
                 .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Polterdesk"),
-                    )
-                    .child(
-                        div()
-                            .text_color(HideIconsTheme::text_secondary())
-                            .text_sm()
-                            .child("Toggle desktop icon visibility via hotkey or double-click."),
-                    ),
-            );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .child("Polterdesk"),
+                        )
+                        .child(
+                            div()
+                                .text_color(HideIconsTheme::text_secondary())
+                                .text_sm()
+                                .child(
+                                    "Toggle desktop icon visibility via hotkey or double-click.",
+                                ),
+                        ),
+                );
 
             let links = div()
                 .flex()
@@ -569,22 +569,11 @@ impl SettingsView {
                         .child("GitHub"),
                 );
 
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(header)
-                    .child(links),
-            );
+            content = content.child(div().flex().flex_col().gap_2().child(header).child(links));
         }
 
         // Separator
-        content = content.child(
-            div()
-                .h(px(1.0))
-                .bg(HideIconsTheme::border()),
-        );
+        content = content.child(div().h(px(1.0)).bg(HideIconsTheme::border()));
 
         // Licenses section
         content = content.child(
