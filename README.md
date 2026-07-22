@@ -61,7 +61,8 @@ Right-click the tray icon and select **Open** (or single-click) to access settin
 
 ### Layout profiles
 
-Open **Settings > Layouts** to save a named snapshot with one of three scopes:
+Open **Settings > Layouts** to save a named snapshot with one of three scopes. Saved profile rows
+scroll independently while the status and controls remain visible:
 
 - **Displays** - the connected monitors' resolutions, orientations, refresh rates, primary display,
   and relative positions
@@ -90,15 +91,19 @@ supported; cloned/mirrored displays are not captured as restorable profiles.
 
 Window restore is open-window-only. Polterdesk never launches applications or reopens windows that
 have been closed. It excludes hidden, cloaked, tool, owned, shell/system, and unidentified-process
-windows. It does not intentionally activate windows or change their Z-order. A non-noop maximized
-placement is skipped when Windows offers no documented focus-safe command, and a focus or Z-order
-change during placement is not reported as a verified success. Elevated applications normally
+windows. It does not intentionally activate windows or change their Z-order. By default, a non-noop
+maximized placement is skipped because Windows has no documented nonactivating maximize command.
+**Restore maximized windows** is a global opt-in that allows the documented activating maximize
+operation for manual and automatic restores. It may briefly move focus or alter window Z-order; all
+other window identity, responsiveness, geometry, and safety checks remain enabled. Elevated
+applications normally
 cannot be moved by a non-elevated Polterdesk process and are reported as skipped. Snap-group state
 and virtual-desktop membership are not captured or restored; a restored rectangle may therefore
 lose its Windows snap relationship, and windows on other virtual desktops may be excluded as
 cloaked.
 
-Every attempt produces a structured restore report. Display topology can be already matching,
+Every attempt produces a structured restore report. Routine automatic no-change notices dismiss after
+four seconds. Display topology can be already matching,
 applied, rolled back, skipped, or failed; window entries are counted as restored, skipped with a
 reason, or indeterminate. An indeterminate result means an asynchronous Windows placement may have
 been posted but could not be verified safely, so inspect that window manually. Skips and warnings
