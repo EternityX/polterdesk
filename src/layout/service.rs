@@ -232,9 +232,22 @@ enum AutomaticCheckpoint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutomaticCancellation {
-    Control,
-    Topology,
+struct AutomaticCancellation {
+    observation_invalidated: bool,
+    block_stale_suppression: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AutomaticCommandEffects {
+    observation_invalidated: bool,
+    newer_display_apply_owns_suppression: bool,
+}
+
+impl AutomaticCommandEffects {
+    fn merge(&mut self, other: Self) {
+        self.observation_invalidated |= other.observation_invalidated;
+        self.newer_display_apply_owns_suppression |= other.newer_display_apply_owns_suppression;
+    }
 }
 
 enum Interruptible<T> {
@@ -324,6 +337,13 @@ where
     }
 
     pub fn handle_command(&mut self, command: LayoutCommand) -> WorkerControl {
+        self.handle_command_with_effects(command).0
+    }
+
+    fn handle_command_with_effects(
+        &mut self,
+        command: LayoutCommand,
+    ) -> (WorkerControl, AutomaticCommandEffects) {
         let operation = operation_for_command(&command, false);
         self.emit(LayoutEvent::OperationStarted {
             operation: operation.clone(),
@@ -406,11 +426,30 @@ where
             ),
         };
 
+        let restore_report = match &result {
+            Ok(LayoutOperationSuccess::RestoreCompleted { report }) => Some(report),
+            _ => None,
+        };
+        let newer_display_apply_owns_suppression = restore_report
+            .is_some_and(|report| matches!(report.topology, TopologyOutcome::Applied));
+        let effects = AutomaticCommandEffects {
+            // Availability depends on the connected set. Restores that never applied a topology
+            // leave the stable monitor observation trustworthy.
+            observation_invalidated: matches!(operation, LayoutOperation::TopologyChanged)
+                || restore_report.is_some_and(|report| {
+                    matches!(
+                        report.topology,
+                        TopologyOutcome::Applied | TopologyOutcome::RolledBack
+                    )
+                }),
+            newer_display_apply_owns_suppression,
+        };
+
         if profiles_changed && result.is_ok() {
             self.emit_profiles();
         }
         self.emit(LayoutEvent::OperationFinished { operation, result });
-        control
+        (control, effects)
     }
 
     fn handle_received_command(
@@ -418,40 +457,46 @@ where
         command: LayoutCommand,
         handled_topology_generation: &mut u64,
     ) -> WorkerControl {
+        self.handle_received_command_with_effects(command, handled_topology_generation)
+            .0
+    }
+
+    fn handle_received_command_with_effects(
+        &mut self,
+        command: LayoutCommand,
+        handled_topology_generation: &mut u64,
+    ) -> (WorkerControl, AutomaticCommandEffects) {
         let is_topology_change = matches!(&command, LayoutCommand::TopologyChanged);
-        let control = self.handle_command(command);
+        let (control, effects) = self.handle_command_with_effects(command);
         if is_topology_change {
             *handled_topology_generation = handled_topology_generation.wrapping_add(1);
         }
-        control
+        (control, effects)
     }
 
     fn drain_queued_commands(
         &mut self,
         commands: &Receiver<LayoutCommand>,
         handled_topology_generation: &mut u64,
-    ) -> (bool, bool, WorkerControl) {
+    ) -> (bool, AutomaticCommandEffects, WorkerControl) {
         let mut processed = false;
-        let mut topology_invalidated = false;
+        let mut effects = AutomaticCommandEffects::default();
         loop {
             match commands.try_recv() {
                 Ok(command) => {
                     processed = true;
-                    topology_invalidated |= matches!(
-                        &command,
-                        LayoutCommand::TopologyChanged | LayoutCommand::RestoreProfile { .. }
-                    );
-                    if self.handle_received_command(command, handled_topology_generation)
-                        == WorkerControl::Shutdown
-                    {
-                        return (processed, topology_invalidated, WorkerControl::Shutdown);
+                    let (control, command_effects) = self
+                        .handle_received_command_with_effects(command, handled_topology_generation);
+                    effects.merge(command_effects);
+                    if control == WorkerControl::Shutdown {
+                        return (processed, effects, WorkerControl::Shutdown);
                     }
                 }
                 Err(TryRecvError::Empty) => {
-                    return (processed, topology_invalidated, WorkerControl::Continue);
+                    return (processed, effects, WorkerControl::Continue);
                 }
                 Err(TryRecvError::Disconnected) => {
-                    return (processed, topology_invalidated, WorkerControl::Shutdown);
+                    return (processed, effects, WorkerControl::Shutdown);
                 }
             }
         }
@@ -466,17 +511,21 @@ where
         };
         let generation_changed_before =
             context.topology_generation.load(Ordering::SeqCst) != context.attempt_generation;
-        let (processed, command_invalidated_topology, control) =
+        let (processed, command_effects, control) =
             self.drain_queued_commands(context.commands, context.handled_topology_generation);
         if control == WorkerControl::Shutdown {
             return AutomaticCheckpoint::Shutdown;
         }
         let generation_changed_after =
             context.topology_generation.load(Ordering::SeqCst) != context.attempt_generation;
-        if command_invalidated_topology || generation_changed_before || generation_changed_after {
-            AutomaticCheckpoint::Cancel(AutomaticCancellation::Topology)
-        } else if processed {
-            AutomaticCheckpoint::Cancel(AutomaticCancellation::Control)
+        let generation_changed = generation_changed_before || generation_changed_after;
+        let observation_invalidated = generation_changed || command_effects.observation_invalidated;
+        if processed || observation_invalidated {
+            AutomaticCheckpoint::Cancel(AutomaticCancellation {
+                observation_invalidated,
+                block_stale_suppression: observation_invalidated
+                    || command_effects.newer_display_apply_owns_suppression,
+            })
         } else {
             AutomaticCheckpoint::Proceed
         }
@@ -639,8 +688,7 @@ where
                             ) {
                                 Interruptible::Complete(result) => result,
                                 Interruptible::Cancelled(result, cancellation) => {
-                                    observation_invalidated =
-                                        cancellation == AutomaticCancellation::Topology;
+                                    observation_invalidated = cancellation.observation_invalidated;
                                     result
                                 }
                                 Interruptible::Shutdown(result) => {
@@ -1010,7 +1058,7 @@ where
                 // evaluate() marks the observation attempted before backend mutation. Reset only
                 // that latch, preserving coordinator state installed by commands just drained.
                 self.coordinator.automatic_attempt_cancelled();
-                if cancellation == AutomaticCancellation::Control
+                if !cancellation.block_stale_suppression
                     && matches!(report.topology, TopologyOutcome::Applied)
                 {
                     self.coordinator
