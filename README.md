@@ -36,7 +36,7 @@ Inspired by [Stardock Fences'](https://www.stardock.com/products/fences/) double
 - **Global hotkey** (default `Ctrl+Alt+H`) works from any application
 - **Taskbar auto-hide** toggles alongside icons (configurable)
 - **Click blocking** prevents accidentally opening files when icons are hidden
-- **Named layout profiles** restore display arrangements and already-open windows
+- **Layouts** save where your windows and monitors are and put them back with one click
 - **Tray icon** with right-click menu for quick access
 
 ## Requirements
@@ -59,62 +59,43 @@ Right-click the tray icon and select **Open** (or single-click) to access settin
 - **Start with Windows** - launch automatically on login
 - **Also hide taskbar** - toggle the taskbar alongside icons
 
-### Layout profiles
+### Layouts
 
-Open **Settings > Layouts** to save a named snapshot with one of three scopes. Saved profile rows
-scroll independently while the status and controls remain visible:
+A layout remembers where your windows and monitors are so you can put them back later. Open
+**Settings > Layouts**, select **Save current layout**, give it a name, and choose what it should
+remember:
 
-- **Displays** - the connected monitors' resolutions, orientations, refresh rates, primary display,
-  and relative positions
-- **Windows** - the positions and minimized/restored state of eligible windows that are open when
-  the profile is captured
-- **Displays + windows** - the display topology first, followed by eligible windows after the
-  topology settles
+- **Windows and monitors** - monitors are arranged first, then windows are put back
+- **Only windows** - position, size, and minimized or maximized state of the windows that are open
+- **Only monitors** - resolution, orientation, refresh rate, main display, and arrangement
 
-Profiles are manual by default: select **Restore** when you want to apply one. A profile containing
-displays can also be **armed** for automatic restore. Only one profile can be armed at a time. After
-Windows reports a display change, Polterdesk waits for stable topology readings before attempting
-the armed profile. Window-only profiles cannot be armed.
+Each saved layout has these actions:
 
-Display restore is deliberately fail-closed. The connected physical monitor set must match the
-saved set exactly; a missing monitor, an extra monitor, or ambiguous identity disables restore and
-automatic restore does not change anything. Disconnecting a saved monitor leaves an armed profile
-waiting. Reconnecting the exact set allows a new automatic attempt after the topology stabilizes.
-Restoring a layout that already matches is a no-op.
+- **Restore** puts everything back.
+- **Update** replaces the layout with what is on screen now. It asks first.
+- **Delete** removes it. It asks first.
+- **Restore when monitors reconnect** restores the layout by itself after a display change, for
+  example when you dock a laptop. One layout at a time can do this, and it must include monitors.
 
-Monitor matching uses EDID identity rather than GPU source or connector IDs, so moving the same
-physical monitors between ports or docks is supported when their EDID data remains available.
-A missing or unreadable EDID makes capture or restore availability unavailable with an error.
-Multiple monitors with valid but indistinguishable identities are reported as ambiguous instead of
-guessed. Both cases fail closed. Only connected, non-overlapping **extended desktop** layouts are
-supported; cloned/mirrored displays are not captured as restorable profiles.
+**Options** apply to every layout:
 
-Window restore is open-window-only. Polterdesk never launches applications or reopens windows that
-have been closed. It excludes hidden, cloaked, tool, owned, shell/system, and unidentified-process
-windows. It does not intentionally activate windows or change their Z-order. By default, a non-noop
-maximized placement is skipped because Windows has no documented nonactivating maximize command.
-**Restore maximized windows** is a global opt-in that allows the documented activating maximize
-operation for manual and automatic restores. It may briefly move focus or alter window Z-order; all
-other window identity, responsiveness, geometry, and safety checks remain enabled. Elevated
-applications normally
-cannot be moved by a non-elevated Polterdesk process and are reported as skipped. Snap-group state
-and virtual-desktop membership are not captured or restored; a restored rectangle may therefore
-lose its Windows snap relationship, and windows on other virtual desktops may be excluded as
-cloaked.
+- **Restore maximized windows** - off by default, because Windows may bring these windows to the
+  front while restoring them. When off, a window that was saved maximized is left alone.
+- **Restore display scaling (experimental)** - also sets each monitor's scale, such as 125%. It uses
+  undocumented Windows behavior that an update could break.
 
-Every attempt produces a structured restore report. Routine automatic no-change notices dismiss after
-four seconds. Display topology can be already matching,
-applied, rolled back, skipped, or failed; window entries are counted as restored, skipped with a
-reason, or indeterminate. An indeterminate result means an asynchronous Windows placement may have
-been posted but could not be verified safely, so inspect that window manually. Skips and warnings
-are nonfatal and do not imply that every requested item was restored.
+Good to know:
 
-Window geometry is stored in DPI-independent units so mixed-DPI monitor layouts work without the
-experimental setting. **Use experimental DPI restoration** additionally attempts to restore each
-display's Windows scaling level. It is off by default because it relies on undocumented Windows CCD
-behavior, may stop working after a Windows update, and can be skipped or reported as a warning when
-the required API behavior is unavailable. Review the restore report after every experimental DPI
-attempt.
+- **Snapped windows** return to the exact place they were snapped to. Windows offers no way to
+  re-create the snap itself, so afterwards they behave like ordinary windows of that size. A window
+  that was snapped and then minimized is saved at its size from before it was snapped.
+- **Closed apps stay closed.** Only windows that are already open are moved. Windows on other
+  virtual desktops are not included.
+- **Apps running as administrator** usually can't be moved unless Polterdesk is too.
+- **Monitors must match.** A layout that includes monitors can only be restored when exactly the same
+  monitors are connected. They are recognized by their built-in ID, so changing ports or docks is
+  fine. Mirrored displays are not supported.
+- After a restore, **Details** lists any window that wasn't moved and why.
 
 The ignored, operator-driven scenarios in `tests/manual_layout_integration.rs` cover the live
 Windows safety checklist. The test harness only prints steps and records an explicit acknowledgement;

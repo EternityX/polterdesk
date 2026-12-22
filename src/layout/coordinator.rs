@@ -51,8 +51,15 @@ pub enum TopologyObservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoRestoreDecision {
     Restore,
-    WaitingForMonitors { missing: usize },
-    ExtraMonitors { extra: usize },
+    /// The saved monitors have just been reconnected and Windows already arranged them as saved,
+    /// but the windows it pushed onto the remaining monitors still have to go back.
+    RestoreWindows,
+    WaitingForMonitors {
+        missing: usize,
+    },
+    ExtraMonitors {
+        extra: usize,
+    },
     AmbiguousMonitors,
     AlreadyMatching,
     AlreadyAttempted,
@@ -65,6 +72,10 @@ pub struct AutoRestoreCoordinator {
     first_read: Option<ObservedTopology>,
     observed_hash: Option<String>,
     attempted_observed_hash: bool,
+    /// The connected set stopped matching the profile and no restore has followed since.
+    monitors_were_different: bool,
+    /// The most recent decision was `RestoreWindows`.
+    restoring_windows: bool,
     suppression: Option<SelfEventSuppression>,
 }
 
@@ -97,6 +108,8 @@ impl AutoRestoreCoordinator {
     pub fn profile_changed(&mut self) {
         self.observed_hash = None;
         self.attempted_observed_hash = false;
+        self.monitors_were_different = false;
+        self.restoring_windows = false;
         self.suppression = None;
     }
 
@@ -104,6 +117,7 @@ impl AutoRestoreCoordinator {
     /// a newer command that ran at the cancellation checkpoint.
     pub fn automatic_attempt_cancelled(&mut self) {
         self.attempted_observed_hash = false;
+        self.monitors_were_different |= std::mem::take(&mut self.restoring_windows);
     }
 
     pub fn record_read(
@@ -156,6 +170,7 @@ impl AutoRestoreCoordinator {
             self.observed_hash = Some(observed.hash.clone());
             self.attempted_observed_hash = false;
         }
+        self.restoring_windows = false;
 
         let saved_monitors: Vec<_> = saved
             .entries
@@ -165,11 +180,13 @@ impl AutoRestoreCoordinator {
         match match_monitors(&saved_monitors, &observed.connected_monitors) {
             Ok(_) => {}
             Err(MonitorMatchError::Missing { saved_indices }) => {
+                self.monitors_were_different = true;
                 return AutoRestoreDecision::WaitingForMonitors {
                     missing: saved_indices.len(),
                 };
             }
             Err(MonitorMatchError::Extra { current_indices }) => {
+                self.monitors_were_different = true;
                 return AutoRestoreDecision::ExtraMonitors {
                     extra: current_indices.len(),
                 };
@@ -178,6 +195,7 @@ impl AutoRestoreCoordinator {
                 return AutoRestoreDecision::AmbiguousMonitors;
             }
         }
+        let reconnected = std::mem::take(&mut self.monitors_were_different);
 
         if self
             .suppression
@@ -197,6 +215,10 @@ impl AutoRestoreCoordinator {
         }
 
         if canonical_layout_matches(saved, &observed.snapshot) {
+            if reconnected {
+                self.restoring_windows = true;
+                return AutoRestoreDecision::RestoreWindows;
+            }
             return AutoRestoreDecision::AlreadyMatching;
         }
         if self.attempted_observed_hash {

@@ -2,6 +2,7 @@ use polterdesk::layout::service::{
     LayoutCommand, LayoutCommandSender, LayoutEvent, LayoutOperation, LayoutOperationFailure,
     LayoutOperationSuccess, ProfileRestoreAvailability, ProfileStatus,
 };
+use polterdesk::layout::windows::MISSING_WINDOW_REASON;
 use polterdesk::layout::{
     DpiOutcome, ProfileScope, ProfileSummary, RestoreReport, SkippedWindow, TopologyOutcome,
     WindowIdentity,
@@ -54,7 +55,7 @@ fn layouts_view_model_builds_trimmed_create_command_and_cancel_resets_form() {
     model.cancel_create();
     assert!(!model.is_creating());
     assert_eq!(model.create_name(), "");
-    assert_eq!(model.create_scope(), ProfileScope::DisplaysOnly);
+    assert_eq!(model.create_scope(), ProfileScope::DisplaysAndWindows);
 }
 
 #[test]
@@ -84,15 +85,18 @@ fn layouts_view_model_disables_unsafe_actions_with_specific_explanations() {
 
     let arm = model.action_state("windows", LayoutAction::ArmToggle);
     assert!(!arm.enabled);
-    assert!(arm.explanation.unwrap().contains("window-only"));
+    assert!(arm.explanation.unwrap().contains("include monitors"));
 
     let missing = model.action_state("missing", LayoutAction::Restore);
     assert!(!missing.enabled);
-    assert!(missing.explanation.unwrap().contains("2 required monitor"));
+    assert!(missing
+        .explanation
+        .unwrap()
+        .contains("Connect 2 more monitors"));
 
     let ambiguous = model.action_state("ambiguous", LayoutAction::Restore);
     assert!(!ambiguous.enabled);
-    assert!(ambiguous.explanation.unwrap().contains("ambiguous"));
+    assert!(ambiguous.explanation.unwrap().contains("apart"));
 }
 
 #[test]
@@ -142,10 +146,7 @@ fn layouts_view_model_turns_actions_into_commands_and_tracks_events() {
     });
     assert!(!model.is_busy());
     assert!(model.status_message().unwrap().contains("updated"));
-    assert!(model
-        .status_message()
-        .unwrap()
-        .contains("DPI query unavailable"));
+    assert_eq!(model.status_details(), ["DPI query unavailable"]);
 }
 
 fn finish_restore(model: &mut LayoutsViewModel, report: RestoreReport) {
@@ -158,64 +159,51 @@ fn finish_restore(model: &mut LayoutsViewModel, report: RestoreReport) {
     });
 }
 
-#[test]
-fn layouts_restore_status_surfaces_topology_failure_reason_as_error() {
-    let mut model = LayoutsViewModel::default();
-    finish_restore(
-        &mut model,
-        RestoreReport {
-            topology: TopologyOutcome::Failed("display driver rejected the layout".into()),
-            dpi: DpiOutcome::NotRequested,
+fn window_result(title: &str, reason: &str) -> SkippedWindow {
+    SkippedWindow {
+        identity: WindowIdentity {
+            title: title.into(),
             ..Default::default()
         },
-    );
-
-    assert_eq!(model.status_tone(), StatusTone::Error);
-    let status = model.status_message().unwrap();
-    assert!(status.contains("Topology: failed"));
-    assert!(status.contains("display driver rejected the layout"));
-    assert!(status.contains("DPI: not requested"));
+        reason: reason.into(),
+    }
 }
 
 #[test]
-fn layouts_restore_status_treats_rolled_back_topology_as_error() {
-    let mut model = LayoutsViewModel::default();
-    finish_restore(
-        &mut model,
-        RestoreReport {
-            topology: TopologyOutcome::RolledBack,
-            dpi: DpiOutcome::NotRequested,
-            ..Default::default()
-        },
-    );
+fn layouts_restore_status_explains_monitor_problems_and_keeps_the_reason_in_details() {
+    for (topology, tone, reason) in [
+        (
+            TopologyOutcome::Failed("display driver rejected the layout".into()),
+            StatusTone::Error,
+            Some("display driver rejected the layout"),
+        ),
+        (TopologyOutcome::RolledBack, StatusTone::Error, None),
+        (
+            TopologyOutcome::Skipped("saved monitor is disconnected".into()),
+            StatusTone::Warning,
+            Some("saved monitor is disconnected"),
+        ),
+    ] {
+        let mut model = LayoutsViewModel::default();
+        finish_restore(
+            &mut model,
+            RestoreReport {
+                topology,
+                ..Default::default()
+            },
+        );
 
-    assert_eq!(model.status_tone(), StatusTone::Error);
-    assert!(model
-        .status_message()
-        .unwrap()
-        .contains("Topology: rolled back"));
+        assert_eq!(model.status_tone(), tone);
+        assert!(model.status_message().unwrap().contains("monitors"));
+        assert_eq!(
+            model.status_details().iter().map(String::as_str).next(),
+            reason
+        );
+    }
 }
 
 #[test]
-fn layouts_restore_status_surfaces_skipped_topology_reason_as_warning() {
-    let mut model = LayoutsViewModel::default();
-    finish_restore(
-        &mut model,
-        RestoreReport {
-            topology: TopologyOutcome::Skipped("saved monitor is disconnected".into()),
-            dpi: DpiOutcome::NotRequested,
-            ..Default::default()
-        },
-    );
-
-    assert_eq!(model.status_tone(), StatusTone::Warning);
-    let status = model.status_message().unwrap();
-    assert!(status.contains("Topology: skipped"));
-    assert!(status.contains("saved monitor is disconnected"));
-}
-
-#[test]
-fn layouts_restore_status_surfaces_dpi_failure_reason_as_warning() {
+fn layouts_restore_status_surfaces_dpi_failure_as_warning() {
     let mut model = LayoutsViewModel::default();
     finish_restore(
         &mut model,
@@ -227,38 +215,70 @@ fn layouts_restore_status_surfaces_dpi_failure_reason_as_warning() {
     );
 
     assert_eq!(model.status_tone(), StatusTone::Warning);
-    let status = model.status_message().unwrap();
-    assert!(status.contains("Topology: applied"));
-    assert!(status.contains("DPI: failed"));
-    assert!(status.contains("DPI setter is unavailable"));
+    assert!(model.status_message().unwrap().contains("scaling"));
+    assert_eq!(model.status_details(), ["DPI setter is unavailable"]);
 }
 
 #[test]
-fn layouts_restore_status_warns_with_warning_and_indeterminate_reasons() {
+fn layouts_restore_status_counts_windows_and_lists_each_problem_in_details() {
     let mut model = LayoutsViewModel::default();
     finish_restore(
         &mut model,
         RestoreReport {
             topology: TopologyOutcome::AlreadyMatching,
-            dpi: DpiOutcome::Skipped("experimental DPI restore is disabled".into()),
-            indeterminate_windows: vec![SkippedWindow {
-                identity: WindowIdentity {
-                    title: "Editor".into(),
-                    ..Default::default()
-                },
-                reason: "window changed before placement could be verified".into(),
-            }],
+            restored_windows: 4,
+            skipped_windows: vec![
+                window_result("Notes", MISSING_WINDOW_REASON),
+                window_result("Editor", "SetWindowPlacement failed: denied"),
+            ],
+            indeterminate_windows: vec![window_result("Chat", "moved late")],
             warnings: vec!["one elevated window could not be inspected".into()],
             ..Default::default()
         },
     );
 
     assert_eq!(model.status_tone(), StatusTone::Warning);
-    let status = model.status_message().unwrap();
-    assert!(status.contains("DPI: skipped"));
-    assert!(status.contains("experimental DPI restore is disabled"));
-    assert!(status.contains("window changed before placement could be verified"));
-    assert!(status.contains("one elevated window could not be inspected"));
+    assert_eq!(
+        model.status_message(),
+        Some("Put back 4 windows. 1 isn't open. 1 couldn't be moved. 1 may be slightly off.")
+    );
+    let details = model.status_details();
+    assert!(details[0].contains("Notes") && details[0].contains("not open"));
+    assert!(details[1].contains("Editor") && details[1].contains("administrator"));
+    assert!(details[2].contains("Chat") && details[2].contains("moved late"));
+    assert_eq!(details[3], "one elevated window could not be inspected");
+}
+
+#[test]
+fn layouts_restore_status_treats_closed_apps_as_normal() {
+    let mut model = LayoutsViewModel::default();
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            topology: TopologyOutcome::AlreadyMatching,
+            restored_windows: 1,
+            skipped_windows: vec![window_result("Notes", MISSING_WINDOW_REASON)],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(model.status_tone(), StatusTone::Neutral);
+    assert_eq!(
+        model.status_message(),
+        Some("Put back 1 window. 1 isn't open.")
+    );
+
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            skipped_windows: vec![window_result("Notes", MISSING_WINDOW_REASON)],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        model.status_message(),
+        Some("None of the saved windows are open.")
+    );
 }
 
 #[test]
@@ -275,31 +295,119 @@ fn layouts_restore_status_keeps_successful_and_noop_outcomes_neutral() {
         );
 
         assert_eq!(model.status_tone(), StatusTone::Neutral);
+        assert!(model.status_details().is_empty());
     }
 }
 
 #[test]
-fn layouts_automatic_no_change_notice_expires_after_four_seconds() {
+fn layouts_routine_notices_expire_but_problems_and_details_stay() {
+    let restore = |automatic| LayoutOperation::RestoreProfile {
+        profile_id: "desk".into(),
+        automatic,
+    };
     let mut model = LayoutsViewModel::default();
     let dismissal = model
         .apply_event(LayoutEvent::OperationFinished {
-            operation: LayoutOperation::RestoreProfile {
-                profile_id: "desk".into(),
-                automatic: true,
-            },
+            operation: restore(true),
             result: Ok(LayoutOperationSuccess::NoChange {
                 reason: "current topology already canonically matches the armed profile".into(),
             }),
         })
-        .expect("automatic no-change notices should be transient");
-
+        .expect("routine notices should be transient");
     assert_eq!(dismissal.delay(), Duration::from_secs(4));
-    assert!(model
-        .status_message()
-        .unwrap()
-        .contains("current topology already"));
     assert!(model.dismiss_status(dismissal.revision()));
     assert_eq!(model.status_message(), None);
+
+    assert!(model
+        .apply_event(LayoutEvent::OperationFinished {
+            operation: restore(false),
+            result: Err(LayoutOperationFailure {
+                message: "store is read-only".into(),
+            }),
+        })
+        .is_none());
+    assert_eq!(model.status_tone(), StatusTone::Error);
+    assert_eq!(model.status_details(), ["store is read-only"]);
+
+    assert!(model
+        .apply_event(LayoutEvent::OperationFinished {
+            operation: restore(false),
+            result: Ok(LayoutOperationSuccess::RestoreCompleted {
+                report: RestoreReport {
+                    restored_windows: 1,
+                    skipped_windows: vec![window_result("Notes", MISSING_WINDOW_REASON)],
+                    ..Default::default()
+                },
+            }),
+        })
+        .is_none());
+
+    model.close_status();
+    assert_eq!(model.status_message(), None);
+}
+
+#[test]
+fn layouts_background_operations_do_not_show_or_replace_messages() {
+    let mut model = LayoutsViewModel::default();
+    model.set_local_error("Give this layout a name first.");
+
+    for (operation, success) in [
+        (
+            LayoutOperation::TopologyChanged,
+            LayoutOperationSuccess::TopologyChangeQueued,
+        ),
+        (
+            LayoutOperation::SetExperimentalDpi { enabled: true },
+            LayoutOperationSuccess::ExperimentalDpiChanged { enabled: true },
+        ),
+    ] {
+        model.apply_event(LayoutEvent::OperationStarted {
+            operation: operation.clone(),
+        });
+        assert!(model
+            .apply_event(LayoutEvent::OperationFinished {
+                operation,
+                result: Ok(success),
+            })
+            .is_none());
+        assert_eq!(
+            model.status_message(),
+            Some("Give this layout a name first.")
+        );
+        assert!(!model.is_busy());
+    }
+}
+
+#[test]
+fn layouts_replacing_or_deleting_asks_first() {
+    let mut model = LayoutsViewModel::default();
+    let profiles = vec![profile(
+        "desk",
+        ProfileScope::DisplaysAndWindows,
+        ProfileRestoreAvailability::Ready,
+    )];
+    model.apply_event(LayoutEvent::ProfilesChanged {
+        profiles,
+        armed_profile_id: None,
+    });
+
+    for action in [LayoutAction::Update, LayoutAction::Delete] {
+        assert!(action.needs_confirmation());
+        model.ask_to_confirm("desk", action);
+        assert_eq!(model.confirming("desk"), Some(action));
+        assert_eq!(model.confirming("other"), None);
+        model.cancel_confirm();
+        assert_eq!(model.confirming("desk"), None);
+    }
+    assert!(!LayoutAction::Restore.needs_confirmation());
+    assert!(!LayoutAction::ArmToggle.needs_confirmation());
+
+    model.ask_to_confirm("desk", LayoutAction::Delete);
+    model.apply_event(LayoutEvent::ProfilesChanged {
+        profiles: Vec::new(),
+        armed_profile_id: None,
+    });
+    assert_eq!(model.confirming("desk"), None);
 }
 
 #[test]
@@ -324,7 +432,7 @@ fn layouts_stale_notice_timer_does_not_clear_a_newer_status() {
     });
 
     assert!(!model.dismiss_status(dismissal.revision()));
-    assert!(model.status_message().unwrap().contains("Updating profile"));
+    assert!(model.status_message().unwrap().contains("Updating layout"));
 }
 
 #[test]
@@ -382,7 +490,7 @@ fn layouts_create_form_resets_only_after_matching_profile_created_success() {
 
     assert!(!model.is_creating());
     assert_eq!(model.create_name(), "");
-    assert_eq!(model.create_scope(), ProfileScope::DisplaysOnly);
+    assert_eq!(model.create_scope(), ProfileScope::DisplaysAndWindows);
 }
 
 #[test]

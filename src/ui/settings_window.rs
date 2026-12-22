@@ -5,6 +5,7 @@ use crate::settings::{
 };
 use crate::ui::layouts_tab::LayoutsTab;
 use crate::ui::theme::HideIconsTheme;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::link::Link;
 use gpui_component::radio::RadioGroup;
@@ -196,12 +197,12 @@ impl SettingsView {
                 Err(_) => self
                     .layouts
                     .model
-                    .set_local_error("The layout service is no longer available."),
+                    .set_local_error("Layouts stopped working. Restart Polterdesk to fix it."),
             },
             None => self
                 .layouts
                 .model
-                .set_local_error("The layout service could not be started."),
+                .set_local_error("Layouts couldn't start. Restart Polterdesk to try again."),
         }
     }
 
@@ -664,6 +665,8 @@ impl Render for SettingsView {
         let settings_content = div().id("settings-content").flex_1().min_h(px(0.0)).p_4();
         let settings_content = if self.active_tab == SettingsTab::Layouts {
             settings_content
+                // Keeps the list clear of the version number.
+                .pb_8()
                 .overflow_hidden()
                 .child(tab_content)
                 .into_any_element()
@@ -681,26 +684,6 @@ impl Render for SettingsView {
             .text_color(HideIconsTheme::text_primary())
             .flex()
             .flex_col()
-            // Tip alert
-            .child({
-                let tip = if self.settings.hide_taskbar_with_icons {
-                    "Double-click on your desktop to toggle visibility of icons and taskbar."
-                } else {
-                    "Double-click on your desktop to toggle visibility of icons."
-                };
-                div()
-                    .mx_4()
-                    .mt_4()
-                    .px_3()
-                    .py_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(HideIconsTheme::border())
-                    .bg(HideIconsTheme::surface())
-                    .text_color(HideIconsTheme::primary())
-                    .text_sm()
-                    .child(tip)
-            })
             // Tab bar
             .child(
                 div().px_4().pt_3().child(
@@ -721,6 +704,29 @@ impl Render for SettingsView {
                         .child(Tab::new().flex_1().label("About")),
                 ),
             )
+            // Tip, on every tab except Layouts, which needs the room. It sits below the tabs so that
+            // they stay put when switching.
+            .when(self.active_tab != SettingsTab::Layouts, |view| {
+                let tip = if self.settings.hide_taskbar_with_icons {
+                    "Double-click on your desktop to toggle visibility of icons and taskbar."
+                } else {
+                    "Double-click on your desktop to toggle visibility of icons."
+                };
+                view.child(
+                    div()
+                        .mx_4()
+                        .mt_4()
+                        .px_3()
+                        .py_2()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(HideIconsTheme::border())
+                        .bg(HideIconsTheme::surface())
+                        .text_color(HideIconsTheme::primary())
+                        .text_sm()
+                        .child(tip),
+                )
+            })
             // Scrollable content area
             .child(settings_content)
             // Version number (absolute bottom-right)

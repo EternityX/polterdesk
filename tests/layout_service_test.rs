@@ -305,6 +305,7 @@ fn window(serial: &str) -> WindowSnapshot {
             height: 600,
             show_state: 1,
             dpi: 96,
+            exact: None,
         },
         monitor: monitor(serial),
     }
@@ -816,6 +817,69 @@ fn layout_service_auto_restore_uses_fake_clock_debounce_stability_and_self_suppr
             result: Ok(LayoutOperationSuccess::NoChange { reason }),
         } if reason.contains("self-generated")
     )));
+}
+
+#[test]
+fn layout_service_auto_restore_returns_windows_after_windows_reconnects_the_displays() {
+    for (scope, expected_window_restores) in [
+        (ProfileScope::DisplaysAndWindows, 1),
+        (ProfileScope::DisplaysOnly, 0),
+    ] {
+        let temp = TempStore::new();
+        let display = FakeDisplay::default();
+        let windows = FakeWindow::default();
+        let clock = ManualClock::default();
+        let (_events, emit) = event_log();
+        let saved = topology(vec![entry("A", 0, true), entry("B", 1920, false)]);
+        let undocked = topology(vec![entry("A", 0, true)]);
+        {
+            let mut state = display.0.lock().unwrap();
+            let captures = [&undocked, &undocked, &saved, &saved, &saved, &saved];
+            state.captures.extend(captures.map(|snapshot| {
+                Ok(DisplayCapture {
+                    snapshot: snapshot.clone(),
+                    warnings: Vec::new(),
+                })
+            }));
+            state
+                .current_monitors
+                .extend((0..2).map(|_| Ok(vec![monitor("A")])));
+            state
+                .current_monitors
+                .extend((0..3).map(|_| Ok(vec![monitor("A"), monitor("B")])));
+            state.restores.push_back(RestoreReport {
+                topology: TopologyOutcome::AlreadyMatching,
+                ..RestoreReport::default()
+            });
+        }
+        let mut store = LayoutProfileStore {
+            armed_profile_id: Some("armed".into()),
+            ..Default::default()
+        };
+        store.profiles.push(profile("armed", scope, saved));
+        let mut worker = LayoutWorker::new(
+            store,
+            temp.path.clone(),
+            display,
+            windows.clone(),
+            clock.clone(),
+            emit,
+        );
+
+        for _ in 0..2 {
+            worker.handle_command(LayoutCommand::TopologyChanged);
+            clock.advance(Duration::from_millis(1500));
+            worker.poll_automatic();
+            clock.advance(Duration::from_millis(500));
+            worker.poll_automatic();
+        }
+
+        assert_eq!(
+            windows.0.lock().unwrap().calls.len(),
+            expected_window_restores,
+            "{scope:?}"
+        );
+    }
 }
 
 #[test]
