@@ -102,6 +102,18 @@ pub struct WindowIdentity {
     pub process_creation_hint: u64,
 }
 
+/// The unrounded form of a window rectangle, valid only on a monitor with the same resolution and
+/// scale. Converting through 96-DPI units can shift an edge by a pixel, which leaves a visible gap
+/// between windows that were snapped side by side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExactPlacement {
+    /// Physical pixels relative to the monitor's top-left corner.
+    pub rect: Rect,
+    pub monitor_width: i32,
+    pub monitor_height: i32,
+    pub monitor_dpi: u32,
+}
+
 /// A window rectangle relative to its target monitor, in 96-DPI units.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowGeometry {
@@ -113,6 +125,8 @@ pub struct WindowGeometry {
     pub show_state: u32,
     #[serde(default)]
     pub dpi: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactPlacement>,
 }
 
 /// A captured eligible desktop window.

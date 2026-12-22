@@ -23,10 +23,10 @@ fn manual_same_layout_noop() {
     manual_checklist(
         "same_layout_noop",
         r#"Prerequisite: use an extended desktop and record the current monitor and window geometry.
-1. In Settings > Layouts, capture a Displays + windows profile.
+1. In Settings > Layouts, save a "Windows and monitors" layout.
 2. Do not move, resize, minimize, maximize, connect, or disconnect anything.
 3. Select Restore for the new profile.
-4. Verify the report says the display topology is already matching.
+4. Verify the message reports every open window as put back and no monitor problem.
 5. Verify the screens do not reconfigure and every observed window keeps the same geometry, focus,
    and Z-order. A window may be counted as handled, but no visible placement should occur."#,
     );
@@ -54,7 +54,8 @@ fn manual_edid_port_swap() {
 fn manual_disconnect_reconnect_automatic_restore() {
     manual_checklist(
         "disconnect_reconnect_automatic_restore",
-        r#"Prerequisite: capture a Displays profile for at least two monitors and arm it.
+        r#"Prerequisite: capture a Displays profile for at least two monitors and turn on
+   "Restore when monitors reconnect".
 1. Disconnect one saved monitor and wait beyond the display-change debounce period.
 2. Verify the armed profile reports that it is waiting for a missing monitor and applies nothing.
 3. Reconnect the same physical monitor, keeping the exact saved physical monitor set connected.
@@ -102,13 +103,13 @@ fn manual_mixed_dpi_restore() {
     manual_checklist(
         "mixed_dpi_restore",
         r#"Prerequisite: use at least two extended monitors with different Windows scaling values.
-1. With experimental DPI restoration off, capture Displays + windows with ordinary test windows on
+1. With "Restore display scaling" off, save "Windows and monitors" with ordinary test windows on
    both monitors, including one window spanning neither monitor boundary nor snap group.
 2. Move the windows and change only monitor positions, then restore the profile.
 3. Verify window rectangles return to equivalent physical locations and sizes on their target
    monitors without focus theft; display scaling itself must remain unchanged.
 4. Read the report and verify all skips, warnings, or indeterminate windows are explicit.
-5. Optionally opt into experimental DPI restoration, update the profile, change scaling, and restore.
+5. Optionally turn on "Restore display scaling", update the profile, change scaling, and restore.
 6. Verify scaling returns only when supported; otherwise verify a DPI skip/failure warning is shown.
    Treat this step as experimental because it uses undocumented Windows CCD behavior."#,
     );

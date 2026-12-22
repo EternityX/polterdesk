@@ -263,6 +263,9 @@ struct AutomaticCommandContext<'a> {
     handled_topology_generation: &'a mut u64,
 }
 
+const ALREADY_MATCHING_REASON: &str =
+    "current topology already canonically matches the armed profile";
+
 pub struct LayoutWorker<D, W, C, E>
 where
     D: DisplayBackend,
@@ -676,7 +679,12 @@ where
                         "armed display profile has no display snapshot",
                     )),
                     Some(saved) => match self.coordinator.evaluate(observed_at, &observed, saved) {
-                        AutoRestoreDecision::Restore => {
+                        AutoRestoreDecision::RestoreWindows if !profile.scope.includes_windows() => {
+                            Ok(LayoutOperationSuccess::NoChange {
+                                reason: ALREADY_MATCHING_REASON.into(),
+                            })
+                        }
+                        AutoRestoreDecision::Restore | AutoRestoreDecision::RestoreWindows => {
                             match self.restore_profile_command_interruptible(
                                 &profile.id,
                                 self.automatic_experimental_dpi,
@@ -720,8 +728,7 @@ where
                         }
                         AutoRestoreDecision::AlreadyMatching => {
                             Ok(LayoutOperationSuccess::NoChange {
-                                reason: "current topology already canonically matches the armed profile"
-                                    .into(),
+                                reason: ALREADY_MATCHING_REASON.into(),
                             })
                         }
                         AutoRestoreDecision::AlreadyAttempted => {

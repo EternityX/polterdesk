@@ -136,7 +136,7 @@ fn layout_coordinator_exact_set_gates_missing_extra_and_canonical_noop() {
         AutoRestoreDecision::ExtraMonitors { extra: 1 }
     );
     assert_eq!(
-        coordinator.evaluate(millis(0), &matching, &saved),
+        AutoRestoreCoordinator::new().evaluate(millis(0), &matching, &saved),
         AutoRestoreDecision::AlreadyMatching
     );
 }
@@ -321,6 +321,44 @@ fn layout_coordinator_suppression_expires_and_profile_changes_clear_it() {
     coordinator.profile_changed();
     assert_eq!(
         coordinator.evaluate(millis(10_001), &observed, &saved),
+        AutoRestoreDecision::AlreadyMatching
+    );
+}
+
+#[test]
+fn layout_coordinator_restores_windows_when_windows_already_put_the_displays_back() {
+    let saved = topology(vec![entry("A", 0, true), entry("B", 1920, false)]);
+    let undocked = ObservedTopology::from_snapshot(topology(vec![entry("A", 0, true)]));
+    let docked = ObservedTopology::from_snapshot(saved.clone());
+    let mut coordinator = AutoRestoreCoordinator::new();
+
+    // A change that never lost a monitor must not shuffle windows around.
+    assert_eq!(
+        coordinator.evaluate(millis(0), &docked, &saved),
+        AutoRestoreDecision::AlreadyMatching
+    );
+    coordinator.evaluate(millis(1), &undocked, &saved);
+    assert_eq!(
+        coordinator.evaluate(millis(2), &docked, &saved),
+        AutoRestoreDecision::RestoreWindows
+    );
+    assert_eq!(
+        coordinator.evaluate(millis(3), &docked, &saved),
+        AutoRestoreDecision::AlreadyMatching
+    );
+
+    // A cancelled attempt is still owed; a changed profile is not.
+    coordinator.evaluate(millis(4), &undocked, &saved);
+    coordinator.evaluate(millis(5), &docked, &saved);
+    coordinator.automatic_attempt_cancelled();
+    assert_eq!(
+        coordinator.evaluate(millis(6), &docked, &saved),
+        AutoRestoreDecision::RestoreWindows
+    );
+    coordinator.evaluate(millis(7), &undocked, &saved);
+    coordinator.profile_changed();
+    assert_eq!(
+        coordinator.evaluate(millis(8), &docked, &saved),
         AutoRestoreDecision::AlreadyMatching
     );
 }

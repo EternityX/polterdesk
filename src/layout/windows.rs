@@ -2,8 +2,8 @@
 
 use super::display::{DisplayBackend, WindowsDisplayBackend};
 use super::{
-    MonitorFingerprint, Rect, RestoreReport, SkippedWindow, WindowGeometry, WindowIdentity,
-    WindowSnapshot,
+    ExactPlacement, MonitorFingerprint, Rect, RestoreReport, SkippedWindow, WindowGeometry,
+    WindowIdentity, WindowSnapshot,
 };
 use std::fmt;
 use std::mem::size_of;
@@ -29,18 +29,22 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumWindows, GetClassNameW, GetDesktopWindow,
     GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SendMessageTimeoutW,
-    SetWindowPlacement, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, WINDOWPLACEMENT, WM_NULL, WPF_ASYNCWINDOWPLACEMENT, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowArranged, IsWindowVisible,
+    SendMessageTimeoutW, SetWindowPlacement, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, WINDOWPLACEMENT, WM_NULL, WPF_ASYNCWINDOWPLACEMENT,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+
+/// Reported for a saved window whose application is not open, which is routine rather than a fault.
+pub const MISSING_WINDOW_REASON: &str = "matching open window is missing";
 
 const NORMAL_SHOW_STATE: u32 = 1;
 const MINIMIZED_SHOW_STATE: u32 = 2;
 const MAXIMIZED_SHOW_STATE: u32 = 3;
 const SHOW_NO_ACTIVATE: u32 = 4;
 const SHOW_MINIMIZED_NO_ACTIVATE: u32 = 7;
-const SHOW_CURRENT_NO_ACTIVATE: u32 = 8;
+const PLACEMENT_ATTEMPTS: u32 = 3;
+const PLACEMENT_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WindowRestorePolicy {
@@ -123,18 +127,32 @@ pub struct LiveMonitor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveWindow {
     pub identity: WindowIdentity,
-    /// Current `GetWindowRect`, retained for diagnostics and safe fallbacks only.
+    /// Current `GetWindowRect` in screen coordinates. Authoritative only while `arranged`.
     pub window_rect: Rect,
     /// Current DWM extended-frame bounds, retained for ownership/fallback only.
     pub frame_rect: Rect,
     /// `WINDOWPLACEMENT.rcNormalPosition` in workspace coordinates. This is authoritative even
-    /// when the current live frame is iconic or maximized.
+    /// when the current live frame is iconic or maximized, but not while the window is `arranged`:
+    /// Windows then reports the rectangle the window had before it was snapped.
     pub normal_position: Rect,
     /// Definitive `MonitorFromWindow` result captured as physical monitor bounds. This avoids
     /// guessing ownership by interpreting workspace coordinates against multiple work areas.
     pub owning_monitor_bounds: Rect,
     pub show_state: u32,
+    /// Whether Windows is currently holding the window in a snapped position.
+    pub arranged: bool,
     pub dpi: u32,
+}
+
+impl LiveWindow {
+    /// The restored-state rectangle a user would expect to get back, in screen coordinates.
+    fn restorable_screen_rect(&self, monitor: &LiveMonitor) -> Result<Rect, WindowError> {
+        if self.arranged {
+            Ok(self.window_rect)
+        } else {
+            workspace_to_screen(self.normal_position, monitor)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +251,8 @@ fn same_executable_and_class(first: &WindowIdentity, second: &WindowIdentity) ->
         && first.class_name.eq_ignore_ascii_case(&second.class_name)
 }
 
+/// Whether an HWND still refers to the window it was matched to moments earlier. The title, and the
+/// ordinal derived from it, are ignored because applications change their titles at any time.
 pub fn revalidated_window_identity_matches(
     expected: &WindowIdentity,
     revalidated: &WindowIdentity,
@@ -241,8 +261,6 @@ pub fn revalidated_window_identity_matches(
         && expected.process_id == revalidated.process_id
         && expected.process_creation_hint == revalidated.process_creation_hint
         && same_executable_and_class(expected, revalidated)
-        && expected.title == revalidated.title
-        && expected.ordinal == revalidated.ordinal
 }
 
 pub fn match_windows(saved: &[WindowIdentity], current: &[WindowIdentity]) -> Vec<MatchOutcome> {
@@ -417,6 +435,16 @@ fn screen_rect_to_geometry(
         height: scale(i64::from(rect.height), 96, monitor.dpi)?,
         show_state: normalize_show_state(show_state),
         dpi,
+        exact: Some(ExactPlacement {
+            rect: translate_rect(
+                rect,
+                -i64::from(monitor.bounds.x),
+                -i64::from(monitor.bounds.y),
+            )?,
+            monitor_width: monitor.bounds.width,
+            monitor_height: monitor.bounds.height,
+            monitor_dpi: monitor.dpi,
+        }),
     })
 }
 
@@ -428,6 +456,17 @@ fn geometry_to_screen_rect(
         return Err(WindowError::InvalidGeometry(
             "saved or target window geometry is invalid".into(),
         ));
+    }
+    if let Some(exact) = geometry.exact.filter(|exact| {
+        exact.monitor_width == monitor.bounds.width
+            && exact.monitor_height == monitor.bounds.height
+            && exact.monitor_dpi == monitor.dpi
+    }) {
+        return translate_rect(
+            exact.rect,
+            i64::from(monitor.bounds.x),
+            i64::from(monitor.bounds.y),
+        );
     }
     Ok(Rect {
         x: checked_i32(
@@ -487,30 +526,22 @@ fn normalize_show_state(show_state: u32) -> u32 {
     }
 }
 
+/// Picks the least intrusive show command that produces the saved state.
+///
+/// `SW_SHOWNA` ("keep the current state") is deliberately never used, even when the state already
+/// matches: it raises top-level windows above the others, and keeps a snapped window marked as
+/// snapped after it has been moved somewhere else.
 pub fn placement_show_command(
     saved_show_state: u32,
-    current_show_state: u32,
     policy: WindowRestorePolicy,
 ) -> Result<u32, WindowError> {
-    let saved = normalize_show_state(saved_show_state);
-    let current = normalize_show_state(current_show_state);
-    if saved == MAXIMIZED_SHOW_STATE {
-        return if policy.allow_activating_maximize {
-            Ok(MAXIMIZED_SHOW_STATE)
-        } else {
-            Err(WindowError::AccessDenied(
-                "maximized-state restore requires the opt-in setting because Windows may activate or reorder the window".into(),
-            ))
-        };
-    }
-    if saved == current {
-        return Ok(SHOW_CURRENT_NO_ACTIVATE);
-    }
-    match saved {
-        NORMAL_SHOW_STATE => Ok(SHOW_NO_ACTIVATE),
+    match normalize_show_state(saved_show_state) {
         MINIMIZED_SHOW_STATE => Ok(SHOW_MINIMIZED_NO_ACTIVATE),
-        MAXIMIZED_SHOW_STATE => unreachable!("maximized state handled above"),
-        _ => unreachable!("show states are normalized above"),
+        MAXIMIZED_SHOW_STATE if policy.allow_activating_maximize => Ok(MAXIMIZED_SHOW_STATE),
+        MAXIMIZED_SHOW_STATE => Err(WindowError::AccessDenied(
+            "maximized-state restore requires the opt-in setting because Windows may activate or reorder the window".into(),
+        )),
+        _ => Ok(SHOW_NO_ACTIVATE),
     }
 }
 
@@ -546,11 +577,10 @@ pub fn capture_window_snapshots(
         .zip(identities)
         .map(|(window, identity)| {
             let monitor = monitor_for_window(window, monitors)?;
-            let normal_screen = workspace_to_screen(window.normal_position, monitor)?;
             Ok(WindowSnapshot {
                 identity,
                 geometry: screen_rect_to_geometry(
-                    normal_screen,
+                    window.restorable_screen_rect(monitor)?,
                     monitor,
                     window.dpi,
                     window.show_state,
@@ -618,7 +648,7 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
         let current_index = match outcome {
             MatchOutcome::Matched { current_index } => current_index,
             MatchOutcome::Missing => {
-                skip(&mut report, saved_window, "matching open window is missing");
+                skip(&mut report, saved_window, MISSING_WINDOW_REASON);
                 continue;
             }
             MatchOutcome::Ambiguous => {
@@ -637,30 +667,13 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
                 continue;
             }
         };
-        if current[current_index].owning_monitor_bounds == monitor.bounds {
-            let current_geometry =
-                workspace_to_screen(current[current_index].normal_position, monitor).and_then(
-                    |screen| {
-                        screen_rect_to_geometry(
-                            screen,
-                            monitor,
-                            current[current_index].dpi,
-                            current[current_index].show_state,
-                        )
-                    },
-                );
-            if current_geometry
-                .as_ref()
-                .is_ok_and(|geometry| same_placement_geometry(*geometry, saved_window.geometry))
-            {
-                report.restored_windows += 1;
-                continue;
-            }
-        }
-        let normal_position = match geometry_to_screen_rect(saved_window.geometry, monitor)
-            .and_then(|screen| screen_to_workspace(screen, monitor))
-        {
-            Ok(position) => position,
+        let current_window = &current[current_index];
+        let on_target_monitor = current_window.owning_monitor_bounds == monitor.bounds;
+        let target = geometry_to_screen_rect(saved_window.geometry, monitor).and_then(|screen| {
+            screen_to_workspace(screen, monitor).map(|workspace| (screen, workspace))
+        });
+        let (target_screen, normal_position) = match target {
+            Ok(target) => target,
             Err(error) => {
                 skip(
                     &mut report,
@@ -670,11 +683,18 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
                 continue;
             }
         };
-        let show_command = match placement_show_command(
-            saved_window.geometry.show_state,
-            current[current_index].show_state,
-            policy,
-        ) {
+        if on_target_monitor
+            && already_placed(
+                current_window,
+                saved_window.geometry,
+                target_screen,
+                monitor,
+            )
+        {
+            report.restored_windows += 1;
+            continue;
+        }
+        let show_command = match placement_show_command(saved_window.geometry.show_state, policy) {
             Ok(command) => command,
             Err(error) => {
                 skip(
@@ -704,11 +724,23 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
                 continue;
             }
         }
-        match backend.set_window_placement(current_index, normal_position, show_command) {
+        // Windows never moves an already-maximized window to another monitor; it only remembers the
+        // new normal rectangle. The window has to be put on the target monitor first.
+        let must_unmaximize = show_command == MAXIMIZED_SHOW_STATE
+            && normalize_show_state(current_window.show_state) == MAXIMIZED_SHOW_STATE
+            && !on_target_monitor;
+        let placement = if must_unmaximize {
+            backend
+                .set_window_placement(current_index, normal_position, SHOW_NO_ACTIVATE)
+                .and_then(|_| {
+                    backend.set_window_placement(current_index, normal_position, show_command)
+                })
+        } else {
+            backend.set_window_placement(current_index, normal_position, show_command)
+        };
+        match placement {
             Ok(PlacementOutcome::Verified) => {
-                match backend
-                    .revalidate_window_identity(current_index, &current[current_index].identity)
-                {
+                match backend.revalidate_window_identity(current_index, &current_window.identity) {
                     Ok(true) => report.restored_windows += 1,
                     Ok(false) => indeterminate(
                         &mut report,
@@ -737,12 +769,29 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
     report
 }
 
-fn same_placement_geometry(first: WindowGeometry, second: WindowGeometry) -> bool {
-    first.x == second.x
-        && first.y == second.y
-        && first.width == second.width
-        && first.height == second.height
-        && normalize_show_state(first.show_state) == normalize_show_state(second.show_state)
+fn already_placed(
+    current: &LiveWindow,
+    saved: WindowGeometry,
+    target_screen: Rect,
+    monitor: &LiveMonitor,
+) -> bool {
+    if normalize_show_state(current.show_state) != normalize_show_state(saved.show_state) {
+        return false;
+    }
+    let Ok(screen) = current.restorable_screen_rect(monitor) else {
+        return false;
+    };
+    if screen == target_screen {
+        return true;
+    }
+    // Profiles saved without exact pixels can only be compared at their rounded precision.
+    saved.exact.is_none()
+        && screen_rect_to_geometry(screen, monitor, current.dpi, current.show_state).is_ok_and(
+            |geometry| {
+                (geometry.x, geometry.y, geometry.width, geometry.height)
+                    == (saved.x, saved.y, saved.width, saved.height)
+            },
+        )
 }
 
 fn skip_all(report: &mut RestoreReport, saved: &[WindowSnapshot], reason: String) {
@@ -955,20 +1004,9 @@ impl WindowRestoreIo for WindowsWindowIo {
         let live = self.current.get(current_index).ok_or_else(|| {
             WindowError::Platform("matched window disappeared before responsiveness check".into())
         })?;
-        let mut message_result = 0usize;
-        // SAFETY: WM_NULL has no payload. ABORTIFHUNG bounds the cross-thread call to 100 ms.
-        let result = unsafe {
-            SendMessageTimeoutW(
-                hwnd_from_hint(live.identity.hwnd_hint),
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                100,
-                Some(&mut message_result),
-            )
-        };
-        Ok(result.0 != 0)
+        Ok(window_processes_messages(hwnd_from_hint(
+            live.identity.hwnd_hint,
+        )))
     }
 
     fn set_window_placement(
@@ -1007,20 +1045,29 @@ impl WindowRestoreIo for WindowsWindowIo {
         placement.rcNormalPosition = rect_to_win32(normal_position)?;
         placement.showCmd = show_command;
         placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-        // SAFETY: The placement packet is initialized, keeps the current flags/min/max points, and
-        // changes only the normal rectangle and uses the least-activating documented show command
-        // for the requested state. No Z-order is supplied; focus/Z-order are verified below.
-        unsafe { SetWindowPlacement(hwnd, &placement) }.map_err(|error| {
-            WindowError::AccessDenied(format!("SetWindowPlacement failed: {error}"))
-        })?;
-        let expected_state = if show_command == SHOW_CURRENT_NO_ACTIVATE {
-            normalize_show_state(live.show_state)
-        } else {
-            normalize_show_state(show_command)
-        };
-        if !verify_queued_placement(hwnd, normal_position, expected_state) {
+        let expected_state = normalize_show_state(show_command);
+        let mut placed = false;
+        for _ in 0..PLACEMENT_ATTEMPTS {
+            // SAFETY: The placement packet is initialized, keeps the current flags/min/max points,
+            // and changes only the normal rectangle and uses the least-activating documented show
+            // command for the requested state. No Z-order is supplied; focus/Z-order are verified
+            // below.
+            unsafe { SetWindowPlacement(hwnd, &placement) }.map_err(|error| {
+                WindowError::AccessDenied(format!("SetWindowPlacement failed: {error}"))
+            })?;
+            placed = verify_queued_placement(hwnd, normal_position, expected_state);
+            // Crossing to a monitor with a different scale makes the window resize itself while it
+            // handles WM_DPICHANGED, just after the requested rectangle was applied. Waiting for
+            // the window to finish exposes that; the placement sticks once it has the new scale.
+            window_processes_messages(hwnd);
+            placed = placed && has_placement(hwnd, normal_position, expected_state);
+            if placed {
+                break;
+            }
+        }
+        if !placed {
             return Ok(PlacementOutcome::Indeterminate(
-                "queued placement remained pending after the 500 ms verification deadline".into(),
+                "window did not keep the requested placement".into(),
             ));
         }
         let safety_after = placement_safety_snapshot(hwnd);
@@ -1048,15 +1095,37 @@ impl WindowRestoreIo for WindowsWindowIo {
     }
 }
 
+/// Sends a no-op message and reports whether the window answered within 100 ms. An answer also
+/// means the window has finished handling everything a preceding placement triggered.
+fn window_processes_messages(hwnd: HWND) -> bool {
+    let mut message_result = 0usize;
+    // SAFETY: WM_NULL has no payload. ABORTIFHUNG bounds the cross-thread call to 100 ms.
+    let result = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            100,
+            Some(&mut message_result),
+        )
+    };
+    result.0 != 0
+}
+
+fn has_placement(hwnd: HWND, expected_position: Rect, expected_state: u32) -> bool {
+    window_placement(hwnd).is_some_and(|placement| {
+        win32_rect(placement.rcNormalPosition) == Some(expected_position)
+            && normalize_show_state(placement.showCmd) == expected_state
+    })
+}
+
 fn verify_queued_placement(hwnd: HWND, expected_position: Rect, expected_state: u32) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + PLACEMENT_TIMEOUT;
     loop {
-        if let Some(placement) = window_placement(hwnd) {
-            if win32_rect(placement.rcNormalPosition) == Some(expected_position)
-                && normalize_show_state(placement.showCmd) == expected_state
-            {
-                return true;
-            }
+        if has_placement(hwnd, expected_position, expected_state) {
+            return true;
         }
         if Instant::now() >= deadline {
             return false;
@@ -1186,6 +1255,8 @@ fn inspect_window(
         normal_position: win32_rect(placement.rcNormalPosition)?,
         owning_monitor_bounds,
         show_state: normalize_show_state(placement.showCmd),
+        // Always false while the window is minimized or maximized.
+        arranged: unsafe { IsWindowArranged(hwnd) }.as_bool(),
         dpi,
     })
 }

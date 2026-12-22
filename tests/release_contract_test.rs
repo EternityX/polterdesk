@@ -147,7 +147,9 @@ fn layouts_status_precedes_controls_and_only_profile_rows_scroll() {
 
     assert!(status < heading && heading < list);
     let list_region = &layouts[list..];
-    assert!(list_region.contains("overflow_y_scrollbar"));
+    assert!(
+        list_region.contains("overflow_y_scroll()") && list_region.contains("Scrollbar::vertical")
+    );
     assert!(settings.contains("SettingsTab::Layouts"));
     assert!(settings.contains("overflow_hidden"));
 }

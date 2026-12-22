@@ -55,6 +55,11 @@ impl HideIconsTheme {
     pub fn text_secondary() -> gpui::Hsla {
         rgb(0x6c7086).into()
     }
+
+    /// Supporting text that must stay readable on a surface: Catppuccin Mocha subtext0 #a6adc8
+    pub fn text_supporting() -> gpui::Hsla {
+        rgb(0xa6adc8).into()
+    }
 }
 
 /// Initialize gpui-component and apply the Catppuccin Mocha theme.
@@ -69,6 +74,8 @@ pub fn apply_theme(cx: &mut gpui::App) {
                 let theme = Theme::global_mut(cx);
                 theme.dark_theme = rc_config.clone();
                 theme.apply_config(&rc_config);
+                // The theme's own color for a switch that is off is invisible on our surfaces.
+                theme.switch = rgb(0x585b70).into();
                 break;
             }
         }

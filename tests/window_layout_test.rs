@@ -6,7 +6,7 @@ use polterdesk::layout::windows::{
     PlacementSafetySnapshot, ShellWindowFacts, WindowError, WindowRestoreIo, WindowRestorePolicy,
 };
 use polterdesk::layout::{
-    MonitorFingerprint, Rect, WindowGeometry, WindowIdentity, WindowSnapshot,
+    ExactPlacement, MonitorFingerprint, Rect, WindowGeometry, WindowIdentity, WindowSnapshot,
 };
 
 fn monitor(serial: &str, bounds: Rect, work_area: Rect, dpi: u32) -> LiveMonitor {
@@ -65,6 +65,7 @@ fn live_window(identity: WindowIdentity, show_state: u32) -> LiveWindow {
             height: 1440,
         },
         show_state,
+        arranged: false,
         dpi: 144,
     }
 }
@@ -337,16 +338,37 @@ fn window_matching_all_renamed_duplicates_are_ambiguous_across_orders_and_hwnds(
 }
 
 #[test]
-fn window_revalidation_rejects_same_process_hwnd_reuse_with_changed_identity() {
+fn window_revalidation_rejects_hwnd_reuse_but_tolerates_title_changes() {
     let expected = identity(99, 44, 1234, "original");
-    let mut reused = expected.clone();
-    reused.title = "replacement".into();
-    assert!(!revalidated_window_identity_matches(&expected, &reused));
-
-    reused.title = expected.title.clone();
-    reused.ordinal = 1;
-    assert!(!revalidated_window_identity_matches(&expected, &reused));
     assert!(revalidated_window_identity_matches(&expected, &expected));
+
+    // Browsers, chat apps and terminals retitle themselves constantly, which also reshuffles
+    // the title-sorted ordinals. Neither says anything about which window this is.
+    let mut retitled = expected.clone();
+    retitled.title = "(1) original".into();
+    retitled.ordinal = 1;
+    assert!(revalidated_window_identity_matches(&expected, &retitled));
+
+    for reused in [
+        WindowIdentity {
+            hwnd_hint: 100,
+            ..expected.clone()
+        },
+        WindowIdentity {
+            process_id: 45,
+            ..expected.clone()
+        },
+        WindowIdentity {
+            process_creation_hint: 1235,
+            ..expected.clone()
+        },
+        WindowIdentity {
+            class_name: "OtherWindow".into(),
+            ..expected.clone()
+        },
+    ] {
+        assert!(!revalidated_window_identity_matches(&expected, &reused));
+    }
 }
 
 #[test]
@@ -378,6 +400,17 @@ fn window_capture_converts_workspace_normal_rect_at_negative_origin_and_144_dpi(
             height: 611,
             show_state: 3,
             dpi: 144,
+            exact: Some(ExactPlacement {
+                rect: Rect {
+                    x: 630,
+                    y: 40,
+                    width: 1216,
+                    height: 916,
+                },
+                monitor_width: 2560,
+                monitor_height: 1440,
+                monitor_dpi: 144,
+            }),
         }
     );
 }
@@ -513,19 +546,16 @@ fn window_capture_uses_definitive_owning_monitor_with_asymmetric_work_areas() {
 }
 
 #[test]
-fn window_show_command_policy_requires_opt_in_for_activating_maximize() {
-    let safe = WindowRestorePolicy::default();
-    assert_eq!(placement_show_command(1, 1, safe).unwrap(), 8);
-    assert_eq!(placement_show_command(2, 2, safe).unwrap(), 8);
-    assert_eq!(placement_show_command(1, 2, safe).unwrap(), 4);
-    assert_eq!(placement_show_command(2, 1, safe).unwrap(), 7);
-    assert!(placement_show_command(3, 1, safe).is_err());
-
-    let opted_in = WindowRestorePolicy {
+fn window_show_command_never_raises_windows_and_requires_opt_in_for_maximize() {
+    let disabled = WindowRestorePolicy::default();
+    let enabled = WindowRestorePolicy {
         allow_activating_maximize: true,
     };
-    assert_eq!(placement_show_command(3, 1, opted_in).unwrap(), 3);
-    assert_eq!(placement_show_command(3, 3, opted_in).unwrap(), 3);
+    // SW_SHOWNOACTIVATE and SW_SHOWMINNOACTIVE; SW_SHOWNA (8) would raise the window.
+    assert_eq!(placement_show_command(1, disabled), Ok(4));
+    assert_eq!(placement_show_command(2, disabled), Ok(7));
+    assert!(placement_show_command(3, disabled).is_err());
+    assert_eq!(placement_show_command(3, enabled), Ok(3));
 }
 
 #[test]
@@ -678,6 +708,7 @@ fn snapshot(identity: WindowIdentity, monitor: &LiveMonitor, show_state: u32) ->
             height: 611,
             show_state,
             dpi: monitor.dpi,
+            exact: None,
         },
         monitor: monitor.fingerprint.clone(),
     }
@@ -927,6 +958,211 @@ fn window_restore_noop_compares_96_dpi_geometry_not_diagnostic_saved_dpi() {
 
     assert_eq!(report.restored_windows, 1);
     assert!(io.placements.is_empty());
+}
+
+/// The real-world report: two windows snapped side by side on a 2560x1440 monitor at 125%.
+/// `normal_position` is what Windows reports for a snapped window: its rectangle from *before*
+/// it was snapped, which here covers the entire monitor.
+fn snapped_monitor() -> LiveMonitor {
+    let bounds = Rect {
+        x: 1008,
+        y: -1440,
+        width: 2560,
+        height: 1440,
+    };
+    monitor("DELL", bounds, bounds, 120)
+}
+
+fn snapped_window(identity: WindowIdentity, window_rect: Rect) -> LiveWindow {
+    LiveWindow {
+        identity,
+        window_rect,
+        frame_rect: window_rect,
+        normal_position: Rect {
+            x: 1009,
+            y: -1439,
+            width: 2558,
+            height: 1438,
+        },
+        owning_monitor_bounds: snapped_monitor().bounds,
+        show_state: 1,
+        arranged: true,
+        dpi: 120,
+    }
+}
+
+const RIGHT_HALF: Rect = Rect {
+    x: 2281,
+    y: -1440,
+    width: 1294,
+    height: 1447,
+};
+const LEFT_HALF: Rect = Rect {
+    x: 1000,
+    y: -1440,
+    width: 1296,
+    height: 1448,
+};
+
+#[test]
+fn snapped_windows_return_to_their_snapped_rectangles_not_their_presnap_ones() {
+    let target = snapped_monitor();
+    let left = snapped_window(identity(10, 1, 100, "left"), LEFT_HALF);
+    let right = snapped_window(identity(20, 2, 200, "right"), RIGHT_HALF);
+    let saved = capture_window_snapshots(
+        &[left.clone(), right.clone()],
+        std::slice::from_ref(&target),
+    )
+    .unwrap();
+
+    // Dragging a snapped window unsnaps it, leaving an ordinary floating window.
+    let floating = Rect {
+        x: 1500,
+        y: -1200,
+        width: 900,
+        height: 700,
+    };
+    let moved = [left, right].map(|window| LiveWindow {
+        window_rect: floating,
+        frame_rect: floating,
+        normal_position: floating,
+        arranged: false,
+        ..window
+    });
+    let mut io = FakeRestoreIo {
+        windows: moved.to_vec(),
+        monitors: vec![target],
+        ..Default::default()
+    };
+    let report = restore_window_snapshots(&mut io, &saved, WindowRestorePolicy::default());
+
+    assert_eq!(report.restored_windows, 2);
+    assert_eq!(
+        io.placements
+            .iter()
+            .map(|(index, rect, _)| (*index, *rect))
+            .collect::<Vec<_>>(),
+        vec![(0, LEFT_HALF), (1, RIGHT_HALF)]
+    );
+}
+
+#[test]
+fn window_snapped_elsewhere_is_moved_and_released_from_its_old_snap() {
+    let target = snapped_monitor();
+    let saved = capture_window_snapshots(
+        &[snapped_window(identity(10, 1, 100, "app"), LEFT_HALF)],
+        std::slice::from_ref(&target),
+    )
+    .unwrap();
+    // Now snapped to the other half: the pre-snap rectangle is unchanged, so comparing only
+    // that would wrongly conclude that nothing moved.
+    let mut io = FakeRestoreIo {
+        windows: vec![snapped_window(identity(10, 1, 100, "app"), RIGHT_HALF)],
+        monitors: vec![target],
+        ..Default::default()
+    };
+
+    restore_window_snapshots(&mut io, &saved, WindowRestorePolicy::default());
+
+    // SW_SHOWNOACTIVATE (4) ends the snap; SW_SHOWNA (8) would leave Windows believing the
+    // window is still snapped.
+    assert_eq!(io.placements, vec![(0, LEFT_HALF, 4)]);
+}
+
+#[test]
+fn window_still_snapped_where_it_was_saved_is_left_alone() {
+    let target = snapped_monitor();
+    let window = snapped_window(identity(10, 1, 100, "app"), LEFT_HALF);
+    let saved =
+        capture_window_snapshots(std::slice::from_ref(&window), std::slice::from_ref(&target))
+            .unwrap();
+    let mut io = FakeRestoreIo {
+        windows: vec![window],
+        monitors: vec![target],
+        ..Default::default()
+    };
+
+    let report = restore_window_snapshots(&mut io, &saved, WindowRestorePolicy::default());
+
+    assert_eq!(report.restored_windows, 1);
+    assert!(io.placements.is_empty());
+}
+
+#[test]
+fn saved_pixels_are_only_reused_on_a_monitor_with_the_same_size_and_scale() {
+    let target = snapped_monitor();
+    let window = snapped_window(identity(10, 1, 100, "app"), LEFT_HALF);
+    let saved =
+        capture_window_snapshots(std::slice::from_ref(&window), std::slice::from_ref(&target))
+            .unwrap();
+    let rescaled = LiveMonitor { dpi: 240, ..target };
+    let mut io = FakeRestoreIo {
+        windows: vec![window],
+        monitors: vec![rescaled],
+        ..Default::default()
+    };
+
+    restore_window_snapshots(&mut io, &saved, WindowRestorePolicy::default());
+
+    let (_, rect, _) = io.placements[0];
+    assert_eq!((rect.width, rect.height), (2593, 2895));
+}
+
+#[test]
+fn maximized_window_on_the_wrong_monitor_is_unmaximized_there_before_maximizing() {
+    let target = snapped_monitor();
+    let elsewhere = monitor(
+        "LG",
+        Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        },
+        Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2088,
+        },
+        144,
+    );
+    let normal = Rect {
+        x: 1200,
+        y: -1300,
+        width: 1000,
+        height: 800,
+    };
+    let saved_window = LiveWindow {
+        normal_position: normal,
+        arranged: false,
+        show_state: 3,
+        ..snapped_window(identity(10, 1, 100, "app"), target.bounds)
+    };
+    let current = LiveWindow {
+        owning_monitor_bounds: elsewhere.bounds,
+        window_rect: elsewhere.bounds,
+        ..saved_window.clone()
+    };
+    let monitors = vec![target, elsewhere];
+    let saved = capture_window_snapshots(&[saved_window], &monitors).unwrap();
+    let mut io = FakeRestoreIo {
+        windows: vec![current],
+        monitors,
+        ..Default::default()
+    };
+
+    let report = restore_window_snapshots(
+        &mut io,
+        &saved,
+        WindowRestorePolicy {
+            allow_activating_maximize: true,
+        },
+    );
+
+    // Windows ignores a new monitor for a window that is already maximized.
+    assert_eq!(io.placements, vec![(0, normal, 4), (0, normal, 3)]);
+    assert_eq!(report.restored_windows, 1);
 }
 
 #[test]

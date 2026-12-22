@@ -4,17 +4,23 @@ use crate::layout::service::{
     LayoutCommand, LayoutEvent, LayoutOperation, LayoutOperationResult, LayoutOperationSuccess,
     ProfileRestoreAvailability, ProfileStatus,
 };
-use crate::layout::{DpiOutcome, ProfileScope, RestoreReport, SkippedWindow, TopologyOutcome};
+use crate::layout::windows::MISSING_WINDOW_REASON;
+use crate::layout::{
+    DpiOutcome, ProfileScope, ProfileSummary, RestoreReport, SkippedWindow, TopologyOutcome,
+};
 use crate::ui::settings_window::SettingsView;
 use crate::ui::theme::HideIconsTheme;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::input::{Input, InputState};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
-use gpui_component::scroll::ScrollableElement;
+use gpui_component::scroll::{Scrollbar, ScrollbarShow};
+use gpui_component::switch::Switch;
+use gpui_component::{Disableable as _, Sizable as _};
 use std::time::Duration;
 
-const AUTOMATIC_NO_CHANGE_NOTICE_DURATION: Duration = Duration::from_secs(4);
+const ROUTINE_NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutAction {
@@ -22,6 +28,13 @@ pub enum LayoutAction {
     Update,
     ArmToggle,
     Delete,
+}
+
+impl LayoutAction {
+    /// Actions that throw away a saved layout, which cannot be undone.
+    pub fn needs_confirmation(self) -> bool {
+        matches!(self, Self::Update | Self::Delete)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,16 +58,6 @@ impl StatusDismissal {
 
     pub fn delay(self) -> Duration {
         self.delay
-    }
-}
-
-impl StatusTone {
-    fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Error, _) | (_, Self::Error) => Self::Error,
-            (Self::Warning, _) | (_, Self::Warning) => Self::Warning,
-            _ => Self::Neutral,
-        }
     }
 }
 
@@ -101,8 +104,8 @@ pub struct LayoutsViewModel {
     create_name: String,
     create_scope: ProfileScope,
     busy_operation: Option<LayoutOperation>,
-    status_message: Option<String>,
-    status_tone: StatusTone,
+    confirming: Option<(String, LayoutAction)>,
+    status: Option<OperationStatus>,
     status_revision: u64,
 }
 
@@ -113,10 +116,10 @@ impl Default for LayoutsViewModel {
             armed_profile_id: None,
             creating: false,
             create_name: String::new(),
-            create_scope: ProfileScope::DisplaysOnly,
+            create_scope: ProfileScope::DisplaysAndWindows,
             busy_operation: None,
-            status_message: None,
-            status_tone: StatusTone::Neutral,
+            confirming: None,
+            status: None,
             status_revision: 0,
         }
     }
@@ -133,14 +136,14 @@ impl LayoutsViewModel {
 
     pub fn begin_create(&mut self) {
         self.creating = true;
-        self.status_message = None;
-        self.bump_status_revision();
+        self.confirming = None;
+        self.set_status(None);
     }
 
     pub fn cancel_create(&mut self) {
         self.creating = false;
         self.create_name.clear();
-        self.create_scope = ProfileScope::DisplaysOnly;
+        self.create_scope = ProfileScope::DisplaysAndWindows;
     }
 
     pub fn is_creating(&self) -> bool {
@@ -172,21 +175,48 @@ impl LayoutsViewModel {
     }
 
     pub fn status_message(&self) -> Option<&str> {
-        self.status_message.as_deref()
+        self.status.as_ref().map(|status| status.message.as_str())
+    }
+
+    /// Specific reasons behind the status message, for people who want to look into a problem.
+    pub fn status_details(&self) -> &[String] {
+        self.status
+            .as_ref()
+            .map_or(&[], |status| status.details.as_slice())
     }
 
     pub fn status_tone(&self) -> StatusTone {
-        self.status_tone
+        self.status
+            .as_ref()
+            .map_or(StatusTone::Neutral, |status| status.tone)
     }
 
     pub fn set_local_error(&mut self, message: impl Into<String>) {
-        self.status_tone = StatusTone::Error;
-        self.status_message = Some(message.into());
-        self.bump_status_revision();
+        self.set_status(Some(OperationStatus::new(StatusTone::Error, message)));
+    }
+
+    pub fn close_status(&mut self) {
+        self.set_status(None);
+    }
+
+    pub fn ask_to_confirm(&mut self, profile_id: &str, action: LayoutAction) {
+        self.confirming = Some((profile_id.into(), action));
+    }
+
+    pub fn cancel_confirm(&mut self) {
+        self.confirming = None;
+    }
+
+    pub fn confirming(&self, profile_id: &str) -> Option<LayoutAction> {
+        self.confirming
+            .as_ref()
+            .filter(|(id, _)| id == profile_id)
+            .map(|(_, action)| *action)
     }
 
     pub fn mark_command_sent(&mut self, command: &LayoutCommand) {
-        self.busy_operation = Some(match command {
+        self.confirming = None;
+        let operation = match command {
             LayoutCommand::CreateProfile { .. } => LayoutOperation::CreateProfile,
             LayoutCommand::UpdateProfile { profile_id, .. } => LayoutOperation::UpdateProfile {
                 profile_id: profile_id.clone(),
@@ -210,23 +240,26 @@ impl LayoutsViewModel {
             }
             LayoutCommand::RefreshProfiles => LayoutOperation::RefreshProfiles,
             LayoutCommand::Shutdown => LayoutOperation::Shutdown,
-        });
-        self.status_tone = StatusTone::Neutral;
-        self.status_message = Some("Layout command queued…".into());
-        self.bump_status_revision();
+        };
+        self.start_operation(operation);
+    }
+
+    fn start_operation(&mut self, operation: LayoutOperation) {
+        if let Some(message) = progress_message(&operation) {
+            self.set_status(Some(OperationStatus::new(StatusTone::Neutral, message)));
+        }
+        self.busy_operation = Some(operation);
     }
 
     pub fn save_create(&self, experimental_dpi: bool) -> Result<LayoutCommand, LayoutActionError> {
         if self.is_busy() {
             return Err(LayoutActionError::new(
-                "Another layout operation is already in progress.",
+                "Wait for the current change to finish.",
             ));
         }
         let name = self.create_name().trim();
         if name.is_empty() {
-            return Err(LayoutActionError::new(
-                "Enter a profile name before saving.",
-            ));
+            return Err(LayoutActionError::new("Give this layout a name first."));
         }
         Ok(LayoutCommand::CreateProfile {
             name: name.into(),
@@ -237,19 +270,21 @@ impl LayoutsViewModel {
 
     pub fn action_state(&self, profile_id: &str, action: LayoutAction) -> ActionState {
         if self.is_busy() {
-            return ActionState::disabled("Another layout operation is in progress.");
+            return ActionState::disabled("Wait for the current change to finish.");
         }
         let Some(profile) = self
             .profiles
             .iter()
             .find(|profile| profile.summary.id == profile_id)
         else {
-            return ActionState::disabled("This profile is no longer available.");
+            return ActionState::disabled("This layout no longer exists.");
         };
         match action {
             LayoutAction::Restore => restore_action_state(&profile.restore_availability),
             LayoutAction::ArmToggle if !profile.summary.scope.includes_displays() => {
-                ActionState::disabled("A window-only profile cannot be armed.")
+                ActionState::disabled(
+                    "Only layouts that include monitors can restore automatically.",
+                )
             }
             LayoutAction::Update | LayoutAction::ArmToggle | LayoutAction::Delete => {
                 ActionState::enabled()
@@ -269,7 +304,7 @@ impl LayoutsViewModel {
             return Err(LayoutActionError::new(
                 state
                     .explanation
-                    .unwrap_or_else(|| "This action is unavailable.".into()),
+                    .unwrap_or_else(|| "This isn't available right now.".into()),
             ));
         }
         Ok(match action {
@@ -293,16 +328,6 @@ impl LayoutsViewModel {
     }
 
     pub fn apply_event(&mut self, event: LayoutEvent) -> Option<StatusDismissal> {
-        let dismiss_automatically = matches!(
-            &event,
-            LayoutEvent::OperationFinished {
-                operation: LayoutOperation::RestoreProfile {
-                    automatic: true,
-                    ..
-                },
-                result: Ok(LayoutOperationSuccess::NoChange { .. }),
-            }
-        );
         match event {
             LayoutEvent::ProfilesChanged {
                 profiles,
@@ -310,286 +335,363 @@ impl LayoutsViewModel {
             } => {
                 self.profiles = profiles;
                 self.armed_profile_id = armed_profile_id;
+                if let Some((id, _)) = &self.confirming {
+                    if !self.profiles.iter().any(|item| &item.summary.id == id) {
+                        self.confirming = None;
+                    }
+                }
+                None
             }
             LayoutEvent::OperationStarted { operation } => {
-                self.busy_operation = Some(operation.clone());
-                self.status_tone = StatusTone::Neutral;
-                self.status_message =
-                    Some(format!("{}…", operation_present_participle(&operation)));
-                self.bump_status_revision();
+                self.start_operation(operation);
+                None
             }
             LayoutEvent::OperationFinished { operation, result } => {
                 self.busy_operation = None;
-                let create_succeeded = matches!(
+                if matches!(
                     (&operation, &result),
                     (
                         LayoutOperation::CreateProfile,
                         Ok(LayoutOperationSuccess::ProfileCreated { .. })
                     )
-                );
-                let status = format_operation_result(&operation, &result);
-                self.status_tone = status.tone;
-                self.status_message = Some(status.message);
-                self.bump_status_revision();
-                if create_succeeded {
+                ) {
                     self.cancel_create();
                 }
+                let status = format_operation_result(&operation, &result)?;
+                let routine = status.tone == StatusTone::Neutral && status.details.is_empty();
+                self.set_status(Some(status));
+                routine.then_some(StatusDismissal {
+                    revision: self.status_revision,
+                    delay: ROUTINE_NOTICE_DURATION,
+                })
             }
         }
-        dismiss_automatically.then_some(StatusDismissal {
-            revision: self.status_revision,
-            delay: AUTOMATIC_NO_CHANGE_NOTICE_DURATION,
-        })
     }
 
     pub fn dismiss_status(&mut self, revision: u64) -> bool {
-        if self.status_revision != revision || self.status_message.is_none() {
+        if self.status_revision != revision || self.status.is_none() {
             return false;
         }
-        self.status_message = None;
-        self.status_tone = StatusTone::Neutral;
-        self.bump_status_revision();
+        self.set_status(None);
         true
     }
 
-    fn bump_status_revision(&mut self) {
+    /// Replaces the status and invalidates any pending dismissal of the previous one.
+    fn set_status(&mut self, status: Option<OperationStatus>) {
+        self.status = status;
         self.status_revision = self.status_revision.wrapping_add(1);
     }
+}
+
+fn count(number: usize, noun: &str) -> String {
+    format!("{number} {noun}{}", if number == 1 { "" } else { "s" })
 }
 
 fn restore_action_state(availability: &ProfileRestoreAvailability) -> ActionState {
     match availability {
         ProfileRestoreAvailability::Ready => ActionState::enabled(),
-        ProfileRestoreAvailability::Missing { count } => ActionState::disabled(format!(
-            "Restore requires {count} required monitor(s) that are not connected."
+        ProfileRestoreAvailability::Missing { count: missing } => ActionState::disabled(format!(
+            "Connect {} to restore this layout.",
+            count(*missing, "more monitor")
         )),
-        ProfileRestoreAvailability::Extra { count } => ActionState::disabled(format!(
-            "Restore requires the exact saved monitor set; {count} extra monitor(s) are connected."
+        ProfileRestoreAvailability::Extra { count: extra } => ActionState::disabled(format!(
+            "Disconnect {} to restore this layout.",
+            count(*extra, "extra monitor")
         )),
-        ProfileRestoreAvailability::Ambiguous => ActionState::disabled(
-            "Restore is disabled because the connected monitor identity is ambiguous.",
-        ),
-        ProfileRestoreAvailability::Unavailable { reason } => ActionState::disabled(format!(
-            "Restore availability could not be checked: {reason}"
-        )),
-    }
-}
-
-fn operation_present_participle(operation: &LayoutOperation) -> &'static str {
-    match operation {
-        LayoutOperation::CreateProfile => "Saving profile",
-        LayoutOperation::UpdateProfile { .. } => "Updating profile",
-        LayoutOperation::RestoreProfile {
-            automatic: true, ..
-        } => "Automatically restoring layout",
-        LayoutOperation::RestoreProfile {
-            automatic: false, ..
-        } => "Restoring layout",
-        LayoutOperation::DeleteProfile { .. } => "Deleting profile",
-        LayoutOperation::ArmProfile { .. } => "Updating auto-restore",
-        LayoutOperation::TopologyChanged => "Checking display changes",
-        LayoutOperation::SetExperimentalDpi { .. } => "Updating DPI restore setting",
-        LayoutOperation::SetRestoreMaximizedWindows { .. } => {
-            "Updating maximized-window restore setting"
+        ProfileRestoreAvailability::Ambiguous => {
+            ActionState::disabled("Can't tell your monitors apart, so this can't be restored.")
         }
-        LayoutOperation::RefreshProfiles => "Refreshing profiles",
-        LayoutOperation::Shutdown => "Stopping layout service",
+        ProfileRestoreAvailability::Unavailable { .. } => {
+            ActionState::disabled("Can't read your monitors right now.")
+        }
     }
 }
 
+#[derive(Debug, Clone)]
 struct OperationStatus {
     message: String,
+    details: Vec<String>,
     tone: StatusTone,
+}
+
+impl OperationStatus {
+    fn new(tone: StatusTone, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            details: Vec::new(),
+            tone,
+        }
+    }
+
+    fn with_details(mut self, details: impl IntoIterator<Item = String>) -> Self {
+        self.details.extend(details);
+        self
+    }
+}
+
+/// The message shown while an operation runs, or None for bookkeeping the user did not ask for or
+/// can already see reflected in a switch.
+fn progress_message(operation: &LayoutOperation) -> Option<&'static str> {
+    match operation {
+        LayoutOperation::CreateProfile => Some("Saving layout…"),
+        LayoutOperation::UpdateProfile { .. } => Some("Updating layout…"),
+        LayoutOperation::RestoreProfile { .. } => Some("Restoring layout…"),
+        LayoutOperation::DeleteProfile { .. }
+        | LayoutOperation::ArmProfile { .. }
+        | LayoutOperation::TopologyChanged
+        | LayoutOperation::SetExperimentalDpi { .. }
+        | LayoutOperation::SetRestoreMaximizedWindows { .. }
+        | LayoutOperation::RefreshProfiles
+        | LayoutOperation::Shutdown => None,
+    }
+}
+
+fn failure_message(operation: &LayoutOperation) -> &'static str {
+    match operation {
+        LayoutOperation::CreateProfile => "Couldn't save the layout.",
+        LayoutOperation::UpdateProfile { .. } => "Couldn't update the layout.",
+        LayoutOperation::RestoreProfile { .. } => "Couldn't restore the layout.",
+        LayoutOperation::DeleteProfile { .. } => "Couldn't delete the layout.",
+        LayoutOperation::ArmProfile { .. } => "Couldn't change automatic restore.",
+        LayoutOperation::TopologyChanged => "Couldn't check your monitors.",
+        LayoutOperation::SetExperimentalDpi { .. }
+        | LayoutOperation::SetRestoreMaximizedWindows { .. } => "Couldn't change that option.",
+        LayoutOperation::RefreshProfiles => "Couldn't load your layouts.",
+        LayoutOperation::Shutdown => "Couldn't stop the layout service.",
+    }
 }
 
 fn format_operation_result(
     operation: &LayoutOperation,
     result: &LayoutOperationResult,
-) -> OperationStatus {
-    match result {
-        Err(failure) => OperationStatus {
-            message: format!("{} failed: {}", operation_label(operation), failure.message),
-            tone: StatusTone::Error,
-        },
-        Ok(success) => format_success(success),
-    }
-}
-
-fn operation_label(operation: &LayoutOperation) -> &'static str {
-    match operation {
-        LayoutOperation::CreateProfile => "Create profile",
-        LayoutOperation::UpdateProfile { .. } => "Update profile",
-        LayoutOperation::RestoreProfile { .. } => "Restore layout",
-        LayoutOperation::DeleteProfile { .. } => "Delete profile",
-        LayoutOperation::ArmProfile { .. } => "Auto-restore change",
-        LayoutOperation::TopologyChanged => "Display-change check",
-        LayoutOperation::SetExperimentalDpi { .. } => "DPI restore setting change",
-        LayoutOperation::SetRestoreMaximizedWindows { .. } => {
-            "Maximized-window restore setting change"
+) -> Option<OperationStatus> {
+    let success = match result {
+        Ok(success) => success,
+        Err(failure) => {
+            return Some(
+                OperationStatus::new(StatusTone::Error, failure_message(operation))
+                    .with_details([failure.message.clone()]),
+            );
         }
-        LayoutOperation::RefreshProfiles => "Profile refresh",
-        LayoutOperation::Shutdown => "Layout service shutdown",
-    }
-}
-
-fn format_success(success: &LayoutOperationSuccess) -> OperationStatus {
-    match success {
+    };
+    Some(match success {
         LayoutOperationSuccess::ProfileCreated { warnings, .. } => {
-            with_warnings("Profile saved.", warnings)
+            saved_status("Layout saved.", warnings)
         }
         LayoutOperationSuccess::ProfileUpdated { warnings, .. } => {
-            with_warnings("Profile updated.", warnings)
+            saved_status("Layout updated.", warnings)
         }
         LayoutOperationSuccess::RestoreCompleted { report } => format_restore_status(report),
-        LayoutOperationSuccess::ProfileDeleted { .. } => neutral("Profile deleted."),
-        LayoutOperationSuccess::ArmChanged {
-            profile_id: Some(_),
-        } => neutral("Automatic restore armed."),
-        LayoutOperationSuccess::ArmChanged { profile_id: None } => {
-            neutral("Automatic restore disarmed.")
+        LayoutOperationSuccess::ProfileDeleted { .. } => {
+            OperationStatus::new(StatusTone::Neutral, "Layout deleted.")
         }
-        LayoutOperationSuccess::ProfilesRefreshed => neutral("Profiles refreshed."),
-        LayoutOperationSuccess::TopologyChangeQueued => neutral("Display change queued."),
-        LayoutOperationSuccess::ExperimentalDpiChanged { enabled: true } => {
-            neutral("Experimental DPI restoration enabled.")
+        LayoutOperationSuccess::WaitingForMonitors { missing } => OperationStatus::new(
+            StatusTone::Neutral,
+            format!(
+                "Your layout will be restored once {} connected.",
+                if *missing == 1 {
+                    "1 more monitor is".into()
+                } else {
+                    format!("{missing} more monitors are")
+                }
+            ),
+        ),
+        LayoutOperationSuccess::Skipped { reason } => OperationStatus::new(
+            StatusTone::Warning,
+            "Your layout wasn't restored automatically.",
+        )
+        .with_details([reason.clone()]),
+        LayoutOperationSuccess::NoChange { .. } => {
+            OperationStatus::new(StatusTone::Neutral, "Everything is already in place.")
         }
-        LayoutOperationSuccess::ExperimentalDpiChanged { enabled: false } => {
-            neutral("Experimental DPI restoration disabled.")
-        }
-        LayoutOperationSuccess::RestoreMaximizedWindowsChanged { enabled: true } => {
-            neutral("Maximized-window restoration enabled.")
-        }
-        LayoutOperationSuccess::RestoreMaximizedWindowsChanged { enabled: false } => {
-            neutral("Maximized-window restoration disabled.")
-        }
-        LayoutOperationSuccess::WaitingForMonitors { missing } => {
-            warning(format!("Waiting for {missing} missing monitor(s)."))
-        }
-        LayoutOperationSuccess::Skipped { reason } => warning(reason.clone()),
-        LayoutOperationSuccess::NoChange { reason } => neutral(reason.clone()),
-        LayoutOperationSuccess::Shutdown => neutral("Layout service stopped."),
-    }
+        LayoutOperationSuccess::ArmChanged { .. }
+        | LayoutOperationSuccess::ProfilesRefreshed
+        | LayoutOperationSuccess::TopologyChangeQueued
+        | LayoutOperationSuccess::ExperimentalDpiChanged { .. }
+        | LayoutOperationSuccess::RestoreMaximizedWindowsChanged { .. }
+        | LayoutOperationSuccess::Shutdown => return None,
+    })
 }
 
-fn neutral(message: impl Into<String>) -> OperationStatus {
-    OperationStatus {
-        message: message.into(),
-        tone: StatusTone::Neutral,
-    }
-}
-
-fn warning(message: impl Into<String>) -> OperationStatus {
-    OperationStatus {
-        message: message.into(),
-        tone: StatusTone::Warning,
-    }
-}
-
-fn with_warnings(message: &str, warnings: &[String]) -> OperationStatus {
+fn saved_status(message: &str, warnings: &[String]) -> OperationStatus {
     if warnings.is_empty() {
-        neutral(message)
+        OperationStatus::new(StatusTone::Neutral, message)
     } else {
-        warning(format!("{message} Warning: {}", warnings.join("; ")))
+        OperationStatus::new(
+            StatusTone::Warning,
+            format!("{message} Some monitor settings couldn't be read."),
+        )
+        .with_details(warnings.iter().cloned())
     }
 }
 
 fn format_restore_status(report: &RestoreReport) -> OperationStatus {
-    let (topology, topology_tone) = format_topology_outcome(&report.topology);
-    let (dpi, dpi_tone) = format_dpi_outcome(&report.dpi);
-    let mut message = format!(
-        "Restore finished. Topology: {topology}. DPI: {dpi}. Windows: {} restored, {} skipped, {} indeterminate.",
-        report.restored_windows,
-        report.skipped_windows.len(),
-        report.indeterminate_windows.len()
-    );
-
-    append_window_reasons(&mut message, "Skipped windows", &report.skipped_windows);
-    append_window_reasons(
-        &mut message,
-        "Indeterminate windows",
-        &report.indeterminate_windows,
-    );
-    if !report.warnings.is_empty() {
-        message.push_str(" Warnings: ");
-        message.push_str(&report.warnings.join("; "));
-        message.push('.');
+    match &report.topology {
+        TopologyOutcome::Failed(reason) => {
+            return OperationStatus::new(StatusTone::Error, "Couldn't rearrange your monitors.")
+                .with_details([reason.clone()])
+                .with_details(report.warnings.iter().cloned());
+        }
+        TopologyOutcome::RolledBack => {
+            return OperationStatus::new(
+                StatusTone::Error,
+                "Couldn't rearrange your monitors, so they were put back as they were.",
+            )
+            .with_details(report.warnings.iter().cloned());
+        }
+        TopologyOutcome::Skipped(reason) => {
+            return OperationStatus::new(
+                StatusTone::Warning,
+                "Not restored: the connected monitors don't match this layout.",
+            )
+            .with_details([reason.clone()])
+            .with_details(report.warnings.iter().cloned());
+        }
+        TopologyOutcome::NotRequested
+        | TopologyOutcome::AlreadyMatching
+        | TopologyOutcome::Applied => {}
     }
 
-    let degraded_windows = !report.skipped_windows.is_empty()
-        || !report.indeterminate_windows.is_empty()
-        || !report.warnings.is_empty();
-    let tone = topology_tone
-        .combine(dpi_tone)
-        .combine(if degraded_windows {
-            StatusTone::Warning
-        } else {
-            StatusTone::Neutral
-        });
-
-    OperationStatus { message, tone }
-}
-
-fn format_topology_outcome(outcome: &TopologyOutcome) -> (String, StatusTone) {
-    match outcome {
-        TopologyOutcome::NotRequested => ("not requested".into(), StatusTone::Neutral),
-        TopologyOutcome::AlreadyMatching => ("already matching".into(), StatusTone::Neutral),
-        TopologyOutcome::Applied => ("applied".into(), StatusTone::Neutral),
-        TopologyOutcome::RolledBack => ("rolled back".into(), StatusTone::Error),
-        TopologyOutcome::Skipped(reason) => (format!("skipped — {reason}"), StatusTone::Warning),
-        TopologyOutcome::Failed(reason) => (format!("failed — {reason}"), StatusTone::Error),
-    }
-}
-
-fn format_dpi_outcome(outcome: &DpiOutcome) -> (String, StatusTone) {
-    match outcome {
-        DpiOutcome::NotRequested => ("not requested".into(), StatusTone::Neutral),
-        DpiOutcome::Applied => ("applied".into(), StatusTone::Neutral),
-        DpiOutcome::Skipped(reason) => (format!("skipped — {reason}"), StatusTone::Warning),
-        DpiOutcome::Failed(reason) => (format!("failed — {reason}"), StatusTone::Warning),
-    }
-}
-
-fn append_window_reasons(message: &mut String, label: &str, windows: &[SkippedWindow]) {
-    if windows.is_empty() {
-        return;
-    }
-    let reasons = windows
+    let not_open = report
+        .skipped_windows
         .iter()
-        .map(|window| {
-            if window.identity.title.is_empty() {
-                window.reason.clone()
-            } else {
-                format!("{}: {}", window.identity.title, window.reason)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    message.push_str(&format!(" {label}: {reasons}."));
+        .filter(|window| window.reason == MISSING_WINDOW_REASON)
+        .count();
+    let not_moved = report.skipped_windows.len() - not_open;
+    let uncertain = report.indeterminate_windows.len();
+
+    let mut sentences = Vec::new();
+    if not_open > 0 && report.restored_windows + not_moved + uncertain == 0 {
+        sentences.push("None of the saved windows are open.".into());
+    } else if report.restored_windows + report.skipped_windows.len() + uncertain > 0 {
+        sentences.push(format!(
+            "Put back {}.",
+            count(report.restored_windows, "window")
+        ));
+        if not_open > 0 {
+            let verb = if not_open == 1 { "isn't" } else { "aren't" };
+            sentences.push(format!("{not_open} {verb} open."));
+        }
+    } else if matches!(report.topology, TopologyOutcome::Applied) {
+        sentences.push("Monitors restored.".into());
+    } else {
+        sentences.push("Everything is already in place.".into());
+    }
+    if not_moved > 0 {
+        sentences.push(format!("{not_moved} couldn't be moved."));
+    }
+    if uncertain > 0 {
+        sentences.push(format!("{uncertain} may be slightly off."));
+    }
+
+    let mut details: Vec<_> = report
+        .skipped_windows
+        .iter()
+        .chain(&report.indeterminate_windows)
+        .map(window_detail)
+        .collect();
+    let dpi_failed = match &report.dpi {
+        DpiOutcome::Failed(reason) => {
+            sentences.push("Display scaling wasn't restored.".into());
+            details.push(reason.clone());
+            true
+        }
+        DpiOutcome::Skipped(reason) => {
+            details.push(reason.clone());
+            false
+        }
+        DpiOutcome::NotRequested | DpiOutcome::Applied => false,
+    };
+    details.extend(report.warnings.iter().cloned());
+
+    let tone = if not_moved > 0 || uncertain > 0 || dpi_failed || !report.warnings.is_empty() {
+        StatusTone::Warning
+    } else {
+        StatusTone::Neutral
+    };
+    OperationStatus::new(tone, sentences.join(" ")).with_details(details)
+}
+
+fn window_detail(window: &SkippedWindow) -> String {
+    let title = if window.identity.title.trim().is_empty() {
+        window
+            .identity
+            .executable_path
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Untitled window")
+    } else {
+        window.identity.title.trim()
+    };
+    format!("{title}: {}", friendly_window_reason(&window.reason))
+}
+
+/// Rewords the common outcomes; anything unusual is passed through so it can still be diagnosed.
+fn friendly_window_reason(reason: &str) -> &str {
+    if reason == MISSING_WINDOW_REASON {
+        "not open"
+    } else if reason.contains("open window is ambiguous") {
+        "several similar windows are open, so it wasn't clear which one to move"
+    } else if reason.contains("opt-in setting") {
+        "it was maximized, and restoring maximized windows is turned off in Options"
+    } else if reason.contains("unresponsive") {
+        "the app isn't responding"
+    } else if reason.contains("monitor fingerprint is missing") {
+        "its monitor isn't connected"
+    } else if reason.contains("SetWindowPlacement failed") {
+        "Windows didn't allow it. The app may be running as administrator"
+    } else {
+        reason
+    }
 }
 
 pub(crate) struct LayoutsTab {
     pub model: LayoutsViewModel,
     name_input: Entity<InputState>,
+    list_scroll: ScrollHandle,
+    options_open: bool,
+    details_open: bool,
+    _name_submitted: Subscription,
 }
 
 impl LayoutsTab {
     pub fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
         let name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Profile name, e.g. Work desk"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Name, for example Work desk"));
+        let name_submitted =
+            cx.subscribe_in(&name_input, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    save_new_layout(this, cx);
+                }
+            });
         Self {
             model: LayoutsViewModel::default(),
             name_input,
+            list_scroll: ScrollHandle::new(),
+            options_open: false,
+            details_open: false,
+            _name_submitted: name_submitted,
         }
     }
 
     pub fn apply_event(&mut self, event: LayoutEvent) -> Option<StatusDismissal> {
-        self.model.apply_event(event)
-    }
-
-    pub fn reset_create_form(&mut self, window: &mut Window, cx: &mut Context<SettingsView>) {
-        self.model.cancel_create();
-        self.name_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        let created = matches!(
+            &event,
+            LayoutEvent::OperationFinished {
+                result: Ok(LayoutOperationSuccess::ProfileCreated { .. }),
+                ..
+            }
+        );
+        let dismissal = self.model.apply_event(event);
+        if self.model.status_details().is_empty() {
+            self.details_open = false;
+        }
+        if created {
+            // New layouts are added at the end of the list.
+            self.list_scroll.scroll_to_bottom();
+        }
+        dismissal
     }
 
     pub fn render(
@@ -598,417 +700,545 @@ impl LayoutsTab {
         restore_maximized_windows: bool,
         cx: &mut Context<SettingsView>,
     ) -> AnyElement {
-        let busy = self.model.is_busy();
-        let profiles = self.model.profiles().to_vec();
-        let creating = self.model.is_creating();
-        let scope = self.model.create_scope();
-        let status = self.model.status_message().map(str::to_owned);
-        let status_tone = self.model.status_tone();
-
-        let mut content = div()
+        let page = if self.model.is_creating() {
+            self.render_new_layout(cx)
+        } else if self.options_open {
+            render_options(experimental_dpi_restore, restore_maximized_windows, cx)
+        } else {
+            self.render_saved_layouts(cx)
+        };
+        div()
             .id("layouts-root")
             .size_full()
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .gap_4()
-            .children(status.map(|message| {
+            .gap_3()
+            .children(self.render_status(cx))
+            .child(page)
+            .into_any_element()
+    }
+
+    fn render_status(&self, cx: &mut Context<SettingsView>) -> Option<Div> {
+        let message = self.model.status_message()?.to_owned();
+        let details = self.model.status_details();
+        let color = match self.model.status_tone() {
+            StatusTone::Error => HideIconsTheme::danger(),
+            StatusTone::Warning => HideIconsTheme::warning(),
+            StatusTone::Neutral => HideIconsTheme::text_primary(),
+        };
+        let border = match self.model.status_tone() {
+            StatusTone::Neutral => HideIconsTheme::border(),
+            _ => color,
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(border)
+                .text_sm()
+                .child(
+                    div()
+                        .id("layout-operation-status")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_color(color)
+                                .child(message),
+                        )
+                        .when(!details.is_empty(), |row| {
+                            row.child(
+                                Button::new("layout-status-details")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.details_open {
+                                        "Hide details"
+                                    } else {
+                                        "Details"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.layouts.details_open = !this.layouts.details_open;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(!self.model.is_busy(), |row| {
+                            row.child(
+                                Button::new("layout-status-close")
+                                    .ghost()
+                                    .small()
+                                    .label("×")
+                                    .tooltip("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.layouts.model.close_status();
+                                        this.layouts.details_open = false;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .when(self.details_open && !details.is_empty(), |status| {
+                    status.child(
+                        div()
+                            .id("layout-status-detail-list")
+                            .max_h(px(96.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(HideIconsTheme::text_supporting())
+                            .children(
+                                details
+                                    .iter()
+                                    .map(|detail| div().flex_shrink_0().child(detail.clone())),
+                            ),
+                    )
+                }),
+        )
+    }
+
+    fn render_saved_layouts(&self, cx: &mut Context<SettingsView>) -> Div {
+        let busy = self.model.is_busy();
+        let profiles = self.model.profiles();
+        let header = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
                 div()
-                    .id("layout-operation-status")
-                    .p_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(match status_tone {
-                        StatusTone::Error => HideIconsTheme::danger(),
-                        StatusTone::Warning => HideIconsTheme::warning(),
-                        StatusTone::Neutral => HideIconsTheme::border(),
-                    })
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_sm()
-                    .text_color(match status_tone {
-                        StatusTone::Error => HideIconsTheme::danger(),
-                        StatusTone::Warning => HideIconsTheme::warning(),
-                        StatusTone::Neutral => HideIconsTheme::text_secondary(),
-                    })
-                    .child(message)
-            }))
+                    .text_color(HideIconsTheme::text_supporting())
+                    .child("Save where everything is now, then put it back with one click."),
+            )
+            .child(
+                Button::new("layout-options")
+                    .ghost()
+                    .small()
+                    .label("Options")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.layouts.options_open = true;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("new-layout-profile")
+                    .primary()
+                    .small()
+                    .label("Save current layout")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.layouts.model.begin_create();
+                        this.layouts.name_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                            input.focus(window, cx);
+                        });
+                        cx.notify();
+                    })),
+            );
+
+        let list = if profiles.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("No layouts yet"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(HideIconsTheme::text_supporting())
+                        .child("Arrange your windows how you like them, then save the layout."),
+                )
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    div()
+                        .id("saved-layouts-list")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.list_scroll)
+                        .pr_4()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(profiles.iter().map(|profile| self.render_card(profile, cx))),
+                )
+                .child(div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.list_scroll).scrollbar_show(ScrollbarShow::Always),
+                ))
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(header)
+            .child(list)
+    }
+
+    fn render_card(&self, profile: &ProfileStatus, cx: &mut Context<SettingsView>) -> Div {
+        let summary = &profile.summary;
+        let id = summary.id.as_str();
+        let automatic = self.model.armed_profile_id() == Some(id);
+        // Why it can't be restored, but not the momentary "wait" while something else is running.
+        let blocked = restore_action_state(&profile.restore_availability).explanation;
+
+        let actions = match self.model.confirming(id) {
+            Some(action) => {
+                let (question, label) = match action {
+                    LayoutAction::Delete => ("Delete this layout?", "Delete"),
+                    _ => ("Replace with what's on screen now?", "Replace"),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().child(question))
+                    .child(self.card_button(id, action, label, cx).map(|button| {
+                        if action == LayoutAction::Delete {
+                            button.danger()
+                        } else {
+                            button.primary()
+                        }
+                    }))
+                    .child(
+                        Button::new(SharedString::from(format!("layout-cancel-{id}")))
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.layouts.model.cancel_confirm();
+                                cx.notify();
+                            })),
+                    )
+            }
+            None => div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    self.card_button(id, LayoutAction::Delete, "Delete", cx)
+                        .ghost(),
+                )
+                .child(
+                    self.card_button(id, LayoutAction::Update, "Update", cx)
+                        .ghost()
+                        .tooltip("Replace this layout with what's on screen now"),
+                )
+                .child(
+                    self.card_button(id, LayoutAction::Restore, "Restore", cx)
+                        .primary(),
+                ),
+        };
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_sm()
+            .border_1()
+            .border_color(if automatic {
+                HideIconsTheme::primary()
+            } else {
+                HideIconsTheme::border()
+            })
+            .bg(HideIconsTheme::surface())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    // Not truncate(): gpui keeps the unshortened text when
+                                    // wrapping is off and the width is flexible.
+                                    .line_clamp(1)
+                                    .text_ellipsis()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Saved layouts"),
+                                    .child(summary.name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(HideIconsTheme::text_secondary())
-                                    .child("Capture and safely restore monitor and window arrangements."),
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(HideIconsTheme::text_supporting())
+                                    .child(describe_contents(summary)),
                             ),
                     )
-                    .child(action_button(
-                        "new-layout-profile",
-                        "New profile",
-                        !busy && !creating,
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            let name = this.layouts.model.create_name().to_owned();
-                            this.layouts
-                                .name_input
-                                .update(cx, |input, cx| input.set_value(&name, window, cx));
-                            this.layouts.model.begin_create();
-                            cx.notify();
-                        }),
-                    )),
+                    .child(div().flex_shrink_0().child(actions)),
             )
+            .children(blocked.map(|reason| {
+                div()
+                    .text_xs()
+                    .text_color(HideIconsTheme::warning())
+                    .child(reason)
+            }))
+            .when(summary.scope.includes_displays(), |card| {
+                let toggle_id = id.to_owned();
+                card.child(
+                    Switch::new(SharedString::from(format!("layout-automatic-{id}")))
+                        .small()
+                        .checked(automatic)
+                        .disabled(self.model.is_busy())
+                        .label("Restore when monitors reconnect")
+                        .text_color(HideIconsTheme::text_supporting())
+                        .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                            run_action(this, &toggle_id, LayoutAction::ArmToggle, cx);
+                        })),
+                )
+            })
+    }
+
+    /// A button that runs `action`, asking for confirmation first when it needs one.
+    fn card_button(
+        &self,
+        profile_id: &str,
+        action: LayoutAction,
+        label: &'static str,
+        cx: &mut Context<SettingsView>,
+    ) -> Button {
+        let id = profile_id.to_owned();
+        Button::new(SharedString::from(format!("layout-{label}-{profile_id}")))
+            .small()
+            .label(label)
+            .disabled(!self.model.action_state(profile_id, action).enabled)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let model = &mut this.layouts.model;
+                if action.needs_confirmation() && model.confirming(&id) != Some(action) {
+                    model.ask_to_confirm(&id, action);
+                    cx.notify();
+                } else {
+                    run_action(this, &id, action, cx);
+                }
+            }))
+    }
+
+    fn render_new_layout(&self, cx: &mut Context<SettingsView>) -> Div {
+        let busy = self.model.is_busy();
+        let scope = self.model.create_scope();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Save current layout"),
+            )
+            .child(Input::new(&self.name_input))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .p_3()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(HideIconsTheme::border())
-                    .bg(HideIconsTheme::surface())
-                    .child(SettingsView::render_toggle(
-                        "experimental-dpi-toggle",
-                        experimental_dpi_restore,
-                        "Use experimental DPI restoration",
-                        |this, _, _, cx| {
-                            this.settings.experimental_dpi_restore =
-                                !this.settings.experimental_dpi_restore;
-                            let enabled = this.settings.experimental_dpi_restore;
-                            this.apply_settings();
-                            this.send_layout_command(LayoutCommand::SetExperimentalDpi { enabled });
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(HideIconsTheme::text_secondary())
-                            .child("Warning: this opt-in uses unsupported Windows display APIs. A Windows update or display driver may reject or change the result."),
-                    )
-                    .child(SettingsView::render_toggle(
-                        "restore-maximized-windows-toggle",
-                        restore_maximized_windows,
-                        "Restore maximized windows",
-                        |this, _, _, cx| {
-                            this.settings.restore_maximized_windows =
-                                !this.settings.restore_maximized_windows;
-                            let enabled = this.settings.restore_maximized_windows;
-                            this.apply_settings();
-                            this.send_layout_command(
-                                LayoutCommand::SetRestoreMaximizedWindows { enabled },
-                            );
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(HideIconsTheme::text_secondary())
-                            .child("Opt in only if needed: Windows may activate or reorder a window while restoring its maximized state."),
-                    ),
-            );
-
-        if creating {
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_3()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(HideIconsTheme::primary())
-                    .bg(HideIconsTheme::surface())
+                    .gap_2()
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Create a layout profile"),
+                            .text_color(HideIconsTheme::text_supporting())
+                            .child("What should it remember?"),
                     )
-                    .child(Input::new(&self.name_input))
                     .child(
-                        RadioGroup::horizontal("layout-profile-scope")
-                            .selected_index(Some(scope_index(scope)))
+                        RadioGroup::vertical("layout-profile-scope")
+                            .selected_index(
+                                SCOPE_CHOICES
+                                    .iter()
+                                    .position(|(choice, _)| *choice == scope),
+                            )
                             .disabled(busy)
                             .on_click(cx.listener(|this, index: &usize, _, cx| {
-                                this.layouts
-                                    .model
-                                    .set_create_scope(scope_from_index(*index));
-                                cx.notify();
+                                if let Some((scope, _)) = SCOPE_CHOICES.get(*index) {
+                                    this.layouts.model.set_create_scope(*scope);
+                                    cx.notify();
+                                }
                             }))
-                            .child("Displays")
-                            .child("Windows")
-                            .child("Displays + windows"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(action_button(
-                                "save-layout-profile",
-                                "Save",
-                                !busy,
-                                None,
-                                cx.listener(|this, _, _, cx| {
-                                    let name = this.layouts.name_input.read(cx).value().to_string();
-                                    this.layouts.model.set_create_name(name);
-                                    match this
-                                        .layouts
-                                        .model
-                                        .save_create(this.settings.experimental_dpi_restore)
-                                    {
-                                        Ok(command) => this.send_layout_command(command),
-                                        Err(error) => {
-                                            this.layouts.model.set_local_error(error.message);
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button(
-                                "cancel-layout-profile",
-                                "Cancel",
-                                !busy,
-                                None,
-                                cx.listener(|this, _, window, cx| {
-                                    this.layouts.reset_create_form(window, cx);
-                                    cx.notify();
-                                }),
-                            )),
+                            .children(SCOPE_CHOICES.map(|(_, label)| label)),
                     ),
-            );
-        }
-
-        let mut profile_list = div()
-            .id("saved-layouts-list")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scrollbar()
-            .pr_1()
-            .flex()
-            .flex_col()
-            .gap_3();
-
-        if profiles.is_empty() {
-            profile_list = profile_list.child(
-                div()
-                    .p_4()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(HideIconsTheme::border())
-                    .text_sm()
-                    .text_color(HideIconsTheme::text_secondary())
-                    .child(
-                        "No saved layouts yet. Create one from the arrangement you are using now.",
-                    ),
-            );
-        } else {
-            profile_list = profile_list.children(profiles.into_iter().map(|profile| {
-                let profile_id = profile.summary.id.clone();
-                let restore = self.model.action_state(&profile_id, LayoutAction::Restore);
-                let update = self.model.action_state(&profile_id, LayoutAction::Update);
-                let arm = self
-                    .model
-                    .action_state(&profile_id, LayoutAction::ArmToggle);
-                let delete = self.model.action_state(&profile_id, LayoutAction::Delete);
-                let armed = self.model.armed_profile_id() == Some(profile_id.as_str());
-                let restore_explanation = restore.explanation.clone();
-                let arm_explanation = arm.explanation.clone();
-
+            )
+            .child(
                 div()
                     .flex()
-                    .flex_col()
                     .gap_2()
-                    .p_3()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if armed {
-                        HideIconsTheme::primary()
-                    } else {
-                        HideIconsTheme::border()
-                    })
-                    .bg(HideIconsTheme::surface())
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(profile.summary.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(HideIconsTheme::text_secondary())
-                                            .child(format!(
-                                                "{} · {} monitor(s) · {} window(s)",
-                                                scope_label(profile.summary.scope),
-                                                profile.summary.display_count,
-                                                profile.summary.window_count
-                                            )),
-                                    ),
-                            )
-                            .when(armed, |row| {
-                                row.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .text_color(HideIconsTheme::primary())
-                                        .child("Armed"),
-                                )
-                            }),
+                        Button::new("save-layout-profile")
+                            .primary()
+                            .small()
+                            .label("Save")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| save_new_layout(this, cx))),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(profile_action_button(
-                                &profile_id,
-                                LayoutAction::Restore,
-                                "Restore",
-                                restore,
-                                cx,
-                            ))
-                            .child(profile_action_button(
-                                &profile_id,
-                                LayoutAction::Update,
-                                "Update",
-                                update,
-                                cx,
-                            ))
-                            .child(profile_action_button(
-                                &profile_id,
-                                LayoutAction::ArmToggle,
-                                if armed { "Disarm" } else { "Arm" },
-                                arm,
-                                cx,
-                            ))
-                            .child(profile_action_button(
-                                &profile_id,
-                                LayoutAction::Delete,
-                                "Delete",
-                                delete,
-                                cx,
-                            )),
-                    )
-                    .children(
-                        [restore_explanation, arm_explanation]
-                            .into_iter()
-                            .flatten()
-                            .map(|explanation| {
-                                div()
-                                    .text_xs()
-                                    .text_color(HideIconsTheme::text_secondary())
-                                    .child(explanation)
-                            }),
-                    )
-            }));
-        }
-
-        content.child(profile_list).into_any_element()
+                        Button::new("cancel-layout-profile")
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.layouts.model.cancel_create();
+                                this.layouts.model.close_status();
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 }
 
-fn profile_action_button(
+const SCOPE_CHOICES: [(ProfileScope, &str); 3] = [
+    (ProfileScope::DisplaysAndWindows, "Windows and monitors"),
+    (ProfileScope::WindowsOnly, "Only windows"),
+    (ProfileScope::DisplaysOnly, "Only monitors"),
+];
+
+fn render_options(
+    experimental_dpi_restore: bool,
+    restore_maximized_windows: bool,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let hint = |text: &'static str| {
+        div()
+            .pl(px(44.0))
+            .text_xs()
+            .text_color(HideIconsTheme::text_supporting())
+            .child(text)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Options for all layouts"),
+                )
+                .child(
+                    Button::new("layout-options-done")
+                        .primary()
+                        .small()
+                        .label("Done")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.layouts.options_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(SettingsView::render_toggle(
+                    "restore-maximized-windows-toggle",
+                    restore_maximized_windows,
+                    "Restore maximized windows",
+                    |this, _, _, cx| {
+                        let enabled = !this.settings.restore_maximized_windows;
+                        this.settings.restore_maximized_windows = enabled;
+                        this.apply_settings();
+                        this.send_layout_command(LayoutCommand::SetRestoreMaximizedWindows {
+                            enabled,
+                        });
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(hint("These windows may jump to the front when they are restored.")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(SettingsView::render_toggle(
+                    "experimental-dpi-toggle",
+                    experimental_dpi_restore,
+                    "Restore display scaling (experimental)",
+                    |this, _, _, cx| {
+                        let enabled = !this.settings.experimental_dpi_restore;
+                        this.settings.experimental_dpi_restore = enabled;
+                        this.apply_settings();
+                        this.send_layout_command(LayoutCommand::SetExperimentalDpi { enabled });
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(hint(
+                    "Also sets each monitor's scale, such as 125%. A Windows update could break this.",
+                )),
+        )
+}
+
+fn save_new_layout(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    let name = view.layouts.name_input.read(cx).value().to_string();
+    let model = &mut view.layouts.model;
+    model.set_create_name(name);
+    match model.save_create(view.settings.experimental_dpi_restore) {
+        Ok(command) => view.send_layout_command(command),
+        Err(error) => model.set_local_error(error.message),
+    }
+    cx.notify();
+}
+
+fn run_action(
+    view: &mut SettingsView,
     profile_id: &str,
     action: LayoutAction,
-    label: &'static str,
-    state: ActionState,
     cx: &mut Context<SettingsView>,
-) -> Stateful<Div> {
-    let id = profile_id.to_string();
-    action_button(
-        SharedString::from(format!("layout-{label}-{profile_id}")),
-        label,
-        state.enabled,
-        state.explanation.as_deref(),
-        cx.listener(move |this, _, _, cx| {
-            let experimental_dpi = this.settings.experimental_dpi_restore;
-            let restore_maximized_windows = this.settings.restore_maximized_windows;
-            match this.layouts.model.command_for(
-                &id,
-                action,
-                experimental_dpi,
-                restore_maximized_windows,
-            ) {
-                Ok(command) => this.send_layout_command(command),
-                Err(error) => this.layouts.model.set_local_error(error.message),
-            }
-            cx.notify();
-        }),
-    )
-}
-
-fn action_button(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    enabled: bool,
-    _explanation: Option<&str>,
-    listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(HideIconsTheme::border())
-        .bg(HideIconsTheme::background())
-        .text_sm()
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.bg(HideIconsTheme::border()))
-                .on_mouse_down(MouseButton::Left, listener)
-        })
-        .child(label)
-}
-
-fn scope_index(scope: ProfileScope) -> usize {
-    match scope {
-        ProfileScope::DisplaysOnly => 0,
-        ProfileScope::WindowsOnly => 1,
-        ProfileScope::DisplaysAndWindows => 2,
+) {
+    let command = view.layouts.model.command_for(
+        profile_id,
+        action,
+        view.settings.experimental_dpi_restore,
+        view.settings.restore_maximized_windows,
+    );
+    match command {
+        Ok(command) => view.send_layout_command(command),
+        Err(error) => view.layouts.model.set_local_error(error.message),
     }
+    cx.notify();
 }
 
-fn scope_from_index(index: usize) -> ProfileScope {
-    match index {
-        1 => ProfileScope::WindowsOnly,
-        2 => ProfileScope::DisplaysAndWindows,
-        _ => ProfileScope::DisplaysOnly,
-    }
-}
-
-fn scope_label(scope: ProfileScope) -> &'static str {
-    match scope {
-        ProfileScope::DisplaysOnly => "Displays",
-        ProfileScope::WindowsOnly => "Windows",
-        ProfileScope::DisplaysAndWindows => "Displays + windows",
+fn describe_contents(summary: &ProfileSummary) -> String {
+    let monitors = count(summary.display_count, "monitor");
+    let windows = count(summary.window_count, "window");
+    match summary.scope {
+        ProfileScope::DisplaysOnly => monitors,
+        ProfileScope::WindowsOnly => windows,
+        ProfileScope::DisplaysAndWindows => format!("{monitors}, {windows}"),
     }
 }
