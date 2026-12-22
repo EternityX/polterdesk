@@ -10,6 +10,7 @@ mod layouts_ui_test;
 mod positions_test;
 mod release_contract_test;
 mod settings_test;
+mod startup_registration_test;
 mod startup_state_test;
 mod state_machine_test;
 mod window_layout_test;
