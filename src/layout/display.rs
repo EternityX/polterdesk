@@ -1214,8 +1214,10 @@ fn read_edid_from_monitor_interface(interface: &[u16]) -> Result<Vec<u8>, String
         return Err("device instance ID has an odd UTF-16 byte count".into());
     }
     let mut instance_id: Vec<u16> = buffer
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| u16::from_le_bytes(*bytes))
         .collect();
     if instance_id.last().copied() != Some(0) {
         instance_id.push(0);
@@ -1345,7 +1347,7 @@ pub fn monitor_fingerprint_from_edid(
     }
     let mut serial_text = String::new();
     let mut descriptor_name = String::new();
-    for descriptor in edid[54..126].chunks_exact(18) {
+    for descriptor in edid[54..126].as_chunks::<18>().0 {
         if descriptor[..3] != [0, 0, 0] {
             continue;
         }
