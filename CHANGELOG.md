@@ -18,6 +18,8 @@ Notable changes to Polterdesk, newest first. Versions follow [Semantic Versionin
 
 ### Fixed
 
+- Double-clicking inside apps that use the same list control as the desktop, such as Everything, no
+  longer hides or shows your icons ([#4](https://github.com/EternityX/polterdesk/issues/4)).
 - Debug builds no longer register themselves to start with Windows.
 
 ### Changed

@@ -1,12 +1,12 @@
 use crate::app_state::SharedState;
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetClassNameW, GetSystemMetrics, SetWindowsHookExW, UnhookWindowsHookEx,
-    WindowFromPoint, HHOOK, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK, WH_MOUSE_LL,
-    WM_LBUTTONDOWN,
+    CallNextHookEx, GetAncestor, GetClassNameW, GetShellWindow, GetSystemMetrics,
+    GetWindowThreadProcessId, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT,
+    HHOOK, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK, WH_MOUSE_LL, WM_LBUTTONDOWN,
 };
 
 static HOOK_STATE: OnceLock<SharedState> = OnceLock::new();
@@ -61,28 +61,67 @@ fn is_double_click(pt: POINT) -> bool {
     is_dblclick
 }
 
-/// Returns true if the point is over a desktop window.
-/// Checks for Progman, WorkerW, SysListView32, and SHELLDLL_DefView (the parent
-/// container of SysListView32 that receives hits when the listview is hidden).
+/// Window classes that receive clicks on empty desktop space. SHELLDLL_DefView is the
+/// parent container of SysListView32 and receives hits when the listview is hidden.
+const DESKTOP_HIT_CLASSES: [&str; 4] = ["Progman", "WorkerW", "SysListView32", "SHELLDLL_DefView"];
+
+/// Returns true if the point is over the desktop.
 fn is_click_on_desktop(pt: POINT) -> bool {
     // SAFETY: WindowFromPoint is a read-only query.
     let hwnd = unsafe { WindowFromPoint(pt) };
-    if hwnd.is_invalid() {
+    !hwnd.is_invalid() && is_desktop_window(hwnd)
+}
+
+/// Returns true if `hwnd` belongs to the shell's desktop.
+///
+/// The class name alone is not enough: other applications host the same controls
+/// (e.g. Everything's result list is a SysListView32), and Explorer windows and file
+/// dialogs embed SHELLDLL_DefView. The top-level ancestor must be the desktop too.
+fn is_desktop_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 256];
+    let name = class_name(hwnd, &mut buf);
+    if !DESKTOP_HIT_CLASSES
+        .iter()
+        .any(|class| utf16_eq(name, class))
+    {
         return false;
     }
 
-    let mut class_name = [0u16; 256];
-    // SAFETY: hwnd is a valid window handle from WindowFromPoint.
-    let len = unsafe { GetClassNameW(hwnd, &mut class_name) } as usize;
-    if len == 0 {
+    // SAFETY: GetAncestor and GetShellWindow are read-only queries; invalid handles
+    // yield a null HWND.
+    let (root, shell) = unsafe { (GetAncestor(hwnd, GA_ROOT), GetShellWindow()) };
+    if root.is_invalid() || shell.is_invalid() {
         return false;
     }
+    if root == shell {
+        // Progman hosts the icons (default layout, and Windows 11 24H2+).
+        return true;
+    }
+    // Windows 10 after Progman receives 0x052C: the icons move into a top-level
+    // WorkerW owned by the shell process.
+    let shell_pid = window_pid(shell);
+    shell_pid != 0
+        && utf16_eq(class_name(root, &mut buf), "WorkerW")
+        && window_pid(root) == shell_pid
+}
 
-    let name = String::from_utf16_lossy(&class_name[..len]);
-    matches!(
-        name.as_str(),
-        "Progman" | "WorkerW" | "SysListView32" | "SHELLDLL_DefView"
-    )
+/// Writes `hwnd`'s class name into `buf` and returns it; empty on failure.
+fn class_name(hwnd: HWND, buf: &mut [u16; 256]) -> &[u16] {
+    // SAFETY: GetClassNameW writes at most buf.len() UTF-16 units into buf.
+    let len = unsafe { GetClassNameW(hwnd, buf) } as usize;
+    &buf[..len]
+}
+
+fn utf16_eq(wide: &[u16], s: &str) -> bool {
+    wide.iter().copied().eq(s.encode_utf16())
+}
+
+/// Returns the id of the process that created `hwnd`; 0 on failure.
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: pid is a valid out-pointer for the duration of the call.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
 }
 
 /// Installs the WH_MOUSE_LL hook. Must be called from the thread that pumps messages.
@@ -157,4 +196,86 @@ unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LP
 
     // SAFETY: Pass unhandled messages to the next hook.
     unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetParent, RegisterClassW, WINDOW_EX_STYLE,
+        WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
+    };
+
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // SAFETY: Default handling for test windows.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    /// Creates a hidden window of `class` owned by this process. Registration fails
+    /// harmlessly if the class already exists (earlier test, or a loaded comctl32).
+    fn create_window(class: PCWSTR, parent: Option<HWND>) -> HWND {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        let style = if parent.is_some() {
+            WS_CHILD
+        } else {
+            WS_OVERLAPPEDWINDOW
+        };
+        // SAFETY: Valid class struct; the created window is destroyed by the caller.
+        unsafe {
+            RegisterClassW(&wc);
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                PCWSTR::null(),
+                style,
+                0,
+                0,
+                100,
+                100,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .expect("create test window")
+        }
+    }
+
+    #[test]
+    fn desktop_class_names_in_other_apps_are_not_desktop() {
+        // Mirrors Everything (SysListView32 result list) and Explorer windows / file
+        // dialogs (SHELLDLL_DefView) hosted under a non-desktop top-level window.
+        let host = create_window(w!("PolterdeskTestHost"), None);
+        let listview = create_window(w!("SysListView32"), Some(host));
+        let defview = create_window(w!("SHELLDLL_DefView"), Some(host));
+        // Top-level WorkerW that is not owned by the shell process.
+        let worker = create_window(w!("WorkerW"), None);
+
+        let results = [listview, defview, worker].map(is_desktop_window);
+
+        // SAFETY: Destroying windows created above on this thread; children go with host.
+        unsafe {
+            let _ = DestroyWindow(worker);
+            let _ = DestroyWindow(host);
+        }
+        assert_eq!(results, [false; 3]);
+    }
+
+    #[test]
+    fn real_desktop_windows_are_desktop() {
+        // Requires a running Explorer desktop; absent in service sessions (e.g. CI).
+        let Some(listview) = crate::desktop::finder::find_desktop_listview() else {
+            return;
+        };
+        // SAFETY: GetParent is a read-only query on a live window.
+        let defview = unsafe { GetParent(listview) }.expect("listview parent");
+
+        assert!(is_desktop_window(listview));
+        assert!(is_desktop_window(defview));
+    }
 }
