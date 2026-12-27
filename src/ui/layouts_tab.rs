@@ -7,17 +7,19 @@ use crate::layout::service::{
 use crate::layout::windows::MISSING_WINDOW_REASON;
 use crate::layout::{
     DpiOutcome, ProfileScope, ProfileSummary, RestoreReport, SkippedWindow, TopologyOutcome,
+    WindowIdentity,
 };
+use crate::ui::icons::PENCIL;
 use crate::ui::settings_window::SettingsView;
 use crate::ui::theme::HideIconsTheme;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
 use gpui_component::scroll::{Scrollbar, ScrollbarShow};
 use gpui_component::switch::Switch;
-use gpui_component::{Disableable as _, Sizable as _};
+use gpui_component::{Disableable as _, Icon, Sizable as _};
 use std::time::Duration;
 
 const ROUTINE_NOTICE_DURATION: Duration = Duration::from_secs(4);
@@ -105,6 +107,7 @@ pub struct LayoutsViewModel {
     create_scope: ProfileScope,
     busy_operation: Option<LayoutOperation>,
     confirming: Option<(String, LayoutAction)>,
+    renaming: Option<String>,
     status: Option<OperationStatus>,
     status_revision: u64,
 }
@@ -119,6 +122,7 @@ impl Default for LayoutsViewModel {
             create_scope: ProfileScope::DisplaysAndWindows,
             busy_operation: None,
             confirming: None,
+            renaming: None,
             status: None,
             status_revision: 0,
         }
@@ -137,6 +141,7 @@ impl LayoutsViewModel {
     pub fn begin_create(&mut self) {
         self.creating = true;
         self.confirming = None;
+        self.renaming = None;
         self.set_status(None);
     }
 
@@ -199,7 +204,73 @@ impl LayoutsViewModel {
         self.set_status(None);
     }
 
+    pub fn begin_rename(&mut self, profile_id: &str) {
+        self.renaming = Some(profile_id.into());
+        self.confirming = None;
+        self.set_status(None);
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.renaming = None;
+        self.set_status(None);
+    }
+
+    /// The layout whose name is being edited.
+    pub fn renaming(&self) -> Option<&str> {
+        self.renaming.as_deref()
+    }
+
+    /// The command that saves the edited name, or None when the name is unchanged.
+    pub fn save_rename(&self, name: &str) -> Result<Option<LayoutCommand>, LayoutActionError> {
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| Some(profile.summary.id.as_str()) == self.renaming())
+        else {
+            return Ok(None);
+        };
+        let name = self.checked_name(name, Some(&profile.summary.id))?;
+        Ok(
+            (name != profile.summary.name).then(|| LayoutCommand::RenameProfile {
+                profile_id: profile.summary.id.clone(),
+                name,
+            }),
+        )
+    }
+
+    /// Trims a new name, and rejects one that is empty or would make two layouts look the same.
+    fn checked_name(
+        &self,
+        name: &str,
+        renamed_id: Option<&str>,
+    ) -> Result<String, LayoutActionError> {
+        if self.is_busy() {
+            return Err(LayoutActionError::new(
+                "Wait for the current change to finish.",
+            ));
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LayoutActionError::new("Give this layout a name first."));
+        }
+        let taken = self
+            .profiles
+            .iter()
+            .map(|profile| &profile.summary)
+            .any(|other| {
+                Some(other.id.as_str()) != renamed_id
+                    && other.name.to_lowercase() == name.to_lowercase()
+            });
+        if taken {
+            return Err(LayoutActionError::new(format!(
+                "You already have a layout called \"{name}\"."
+            )));
+        }
+        Ok(name.into())
+    }
+
     pub fn ask_to_confirm(&mut self, profile_id: &str, action: LayoutAction) {
+        self.renaming = None;
         self.confirming = Some((profile_id.into(), action));
     }
 
@@ -219,6 +290,9 @@ impl LayoutsViewModel {
         let operation = match command {
             LayoutCommand::CreateProfile { .. } => LayoutOperation::CreateProfile,
             LayoutCommand::UpdateProfile { profile_id, .. } => LayoutOperation::UpdateProfile {
+                profile_id: profile_id.clone(),
+            },
+            LayoutCommand::RenameProfile { profile_id, .. } => LayoutOperation::RenameProfile {
                 profile_id: profile_id.clone(),
             },
             LayoutCommand::RestoreProfile { profile_id, .. } => LayoutOperation::RestoreProfile {
@@ -252,17 +326,8 @@ impl LayoutsViewModel {
     }
 
     pub fn save_create(&self, experimental_dpi: bool) -> Result<LayoutCommand, LayoutActionError> {
-        if self.is_busy() {
-            return Err(LayoutActionError::new(
-                "Wait for the current change to finish.",
-            ));
-        }
-        let name = self.create_name().trim();
-        if name.is_empty() {
-            return Err(LayoutActionError::new("Give this layout a name first."));
-        }
         Ok(LayoutCommand::CreateProfile {
-            name: name.into(),
+            name: self.checked_name(self.create_name(), None)?,
             scope: self.create_scope,
             experimental_dpi,
         })
@@ -335,10 +400,12 @@ impl LayoutsViewModel {
             } => {
                 self.profiles = profiles;
                 self.armed_profile_id = armed_profile_id;
-                if let Some((id, _)) = &self.confirming {
-                    if !self.profiles.iter().any(|item| &item.summary.id == id) {
-                        self.confirming = None;
-                    }
+                let exists = |id: &str| self.profiles.iter().any(|item| item.summary.id == id);
+                if self.confirming.as_ref().is_some_and(|(id, _)| !exists(id)) {
+                    self.confirming = None;
+                }
+                if self.renaming.as_ref().is_some_and(|id| !exists(id)) {
+                    self.renaming = None;
                 }
                 None
             }
@@ -356,6 +423,10 @@ impl LayoutsViewModel {
                     )
                 ) {
                     self.cancel_create();
+                }
+                // Until then the edited name stays on screen, so a failure doesn't lose it.
+                if matches!(&result, Ok(LayoutOperationSuccess::ProfileRenamed { .. })) {
+                    self.cancel_rename();
                 }
                 let status = format_operation_result(&operation, &result)?;
                 let routine = status.tone == StatusTone::Neutral && status.details.is_empty();
@@ -436,7 +507,8 @@ fn progress_message(operation: &LayoutOperation) -> Option<&'static str> {
         LayoutOperation::CreateProfile => Some("Saving layout…"),
         LayoutOperation::UpdateProfile { .. } => Some("Updating layout…"),
         LayoutOperation::RestoreProfile { .. } => Some("Restoring layout…"),
-        LayoutOperation::DeleteProfile { .. }
+        LayoutOperation::RenameProfile { .. }
+        | LayoutOperation::DeleteProfile { .. }
         | LayoutOperation::ArmProfile { .. }
         | LayoutOperation::TopologyChanged
         | LayoutOperation::SetExperimentalDpi { .. }
@@ -450,6 +522,7 @@ fn failure_message(operation: &LayoutOperation) -> &'static str {
     match operation {
         LayoutOperation::CreateProfile => "Couldn't save the layout.",
         LayoutOperation::UpdateProfile { .. } => "Couldn't update the layout.",
+        LayoutOperation::RenameProfile { .. } => "Couldn't rename the layout.",
         LayoutOperation::RestoreProfile { .. } => "Couldn't restore the layout.",
         LayoutOperation::DeleteProfile { .. } => "Couldn't delete the layout.",
         LayoutOperation::ArmProfile { .. } => "Couldn't change automatic restore.",
@@ -504,7 +577,8 @@ fn format_operation_result(
         LayoutOperationSuccess::NoChange { .. } => {
             OperationStatus::new(StatusTone::Neutral, "Everything is already in place.")
         }
-        LayoutOperationSuccess::ArmChanged { .. }
+        LayoutOperationSuccess::ProfileRenamed { .. }
+        | LayoutOperationSuccess::ArmChanged { .. }
         | LayoutOperationSuccess::ProfilesRefreshed
         | LayoutOperationSuccess::TopologyChangeQueued
         | LayoutOperationSuccess::ExperimentalDpiChanged { .. }
@@ -584,12 +658,12 @@ fn format_restore_status(report: &RestoreReport) -> OperationStatus {
         sentences.push(format!("{uncertain} may be slightly off."));
     }
 
-    let mut details: Vec<_> = report
-        .skipped_windows
-        .iter()
-        .chain(&report.indeterminate_windows)
-        .map(window_detail)
-        .collect();
+    let mut details = window_details(
+        report
+            .skipped_windows
+            .iter()
+            .chain(&report.indeterminate_windows),
+    );
     let dpi_failed = match &report.dpi {
         DpiOutcome::Failed(reason) => {
             sentences.push("Display scaling wasn't restored.".into());
@@ -612,27 +686,99 @@ fn format_restore_status(report: &RestoreReport) -> OperationStatus {
     OperationStatus::new(tone, sentences.join(" ")).with_details(details)
 }
 
-fn window_detail(window: &SkippedWindow) -> String {
-    let title = if window.identity.title.trim().is_empty() {
-        window
-            .identity
-            .executable_path
-            .rsplit(['\\', '/'])
-            .next()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("Untitled window")
-    } else {
-        window.identity.title.trim()
+/// One line per app and outcome, in the order they were first reported.
+fn window_details<'a>(windows: impl Iterator<Item = &'a SkippedWindow>) -> Vec<String> {
+    let mut groups: Vec<(String, &str, usize)> = Vec::new();
+    for window in windows {
+        let app = app_name(&window.identity);
+        let reason = friendly_window_reason(&window.reason);
+        match groups
+            .iter_mut()
+            .find(|(name, other, _)| *name == app && *other == reason)
+        {
+            Some((_, _, windows)) => *windows += 1,
+            None => groups.push((app, reason, 1)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(app, reason, windows)| match windows {
+            1 => format!("{app}: {reason}"),
+            _ => format!("{app} ({windows} windows): {reason}"),
+        })
+        .collect()
+}
+
+/// Names the app rather than the window, whose saved title is usually out of date. Most apps put
+/// their name in the title, where it reads better than the program's file name.
+fn app_name(identity: &WindowIdentity) -> String {
+    let letters = |text: &str| -> String {
+        text.chars()
+            .filter(|character| character.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
     };
-    format!("{title}: {}", friendly_window_reason(&window.reason))
+    let title = identity.title.trim();
+    let file_name = identity
+        .executable_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    let program = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(name, _)| name);
+    let program_letters = letters(program);
+    if program_letters.is_empty() {
+        return if title.is_empty() {
+            "Unknown app".into()
+        } else {
+            title.into()
+        };
+    }
+    if program_letters == "applicationframehost" && !title.is_empty() {
+        return title.into();
+    }
+
+    let parts: Vec<_> = title
+        .split(" - ")
+        .flat_map(|part| part.split(" \u{2014} "))
+        .map(|part| part.trim().trim_end_matches("(Administrator)").trim_end())
+        .collect();
+    let named_after_program = parts.iter().rev().find(|part| {
+        let part = letters(part);
+        part.len() >= 3
+            && (part.starts_with(&program_letters) || program_letters.starts_with(&part))
+    });
+    if let Some(name) = named_after_program {
+        return (*name).into();
+    }
+    if let [_, .., last] = parts.as_slice() {
+        if !last.is_empty() {
+            return (*last).into();
+        }
+    }
+
+    // "WindowsTerminal" reads as "Windows Terminal".
+    let mut name = String::new();
+    let mut after_lowercase = false;
+    for character in program.chars() {
+        if after_lowercase && character.is_uppercase() {
+            name.push(' ');
+        }
+        if name.is_empty() {
+            name.extend(character.to_uppercase());
+        } else {
+            name.push(character);
+        }
+        after_lowercase = character.is_lowercase();
+    }
+    name
 }
 
 /// Rewords the common outcomes; anything unusual is passed through so it can still be diagnosed.
 fn friendly_window_reason(reason: &str) -> &str {
     if reason == MISSING_WINDOW_REASON {
         "not open"
-    } else if reason.contains("open window is ambiguous") {
-        "several similar windows are open, so it wasn't clear which one to move"
     } else if reason.contains("opt-in setting") {
         "it was maximized, and restoring maximized windows is turned off in Options"
     } else if reason.contains("unresponsive") {
@@ -649,10 +795,11 @@ fn friendly_window_reason(reason: &str) -> &str {
 pub(crate) struct LayoutsTab {
     pub model: LayoutsViewModel,
     name_input: Entity<InputState>,
+    rename_input: Entity<InputState>,
     list_scroll: ScrollHandle,
     options_open: bool,
     details_open: bool,
-    _name_submitted: Subscription,
+    _submitted: [Subscription; 2],
 }
 
 impl LayoutsTab {
@@ -665,13 +812,24 @@ impl LayoutsTab {
                     save_new_layout(this, cx);
                 }
             });
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Layout name"));
+        let rename_submitted = cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    save_rename(this, cx);
+                }
+            },
+        );
         Self {
             model: LayoutsViewModel::default(),
             name_input,
+            rename_input,
             list_scroll: ScrollHandle::new(),
             options_open: false,
             details_open: false,
-            _name_submitted: name_submitted,
+            _submitted: [name_submitted, rename_submitted],
         }
     }
 
@@ -722,15 +880,16 @@ impl LayoutsTab {
     fn render_status(&self, cx: &mut Context<SettingsView>) -> Option<Div> {
         let message = self.model.status_message()?.to_owned();
         let details = self.model.status_details();
-        let color = match self.model.status_tone() {
-            StatusTone::Error => HideIconsTheme::danger(),
-            StatusTone::Warning => HideIconsTheme::warning(),
-            StatusTone::Neutral => HideIconsTheme::text_primary(),
+        let (fill, text) = match self.model.status_tone() {
+            StatusTone::Error => (HideIconsTheme::danger(), HideIconsTheme::background()),
+            StatusTone::Warning => (HideIconsTheme::warning(), HideIconsTheme::background()),
+            StatusTone::Neutral => (HideIconsTheme::surface(), HideIconsTheme::text_primary()),
         };
-        let border = match self.model.status_tone() {
-            StatusTone::Neutral => HideIconsTheme::border(),
-            _ => color,
-        };
+        // The theme's own ghost buttons are unreadable on the bright fills.
+        let button = ButtonCustomVariant::new(cx)
+            .foreground(text)
+            .hover(text.opacity(0.12))
+            .active(text.opacity(0.2));
         Some(
             div()
                 .flex_shrink_0()
@@ -740,8 +899,8 @@ impl LayoutsTab {
                 .px_3()
                 .py_1p5()
                 .rounded_sm()
-                .border_1()
-                .border_color(border)
+                .bg(fill)
+                .text_color(text)
                 .text_sm()
                 .child(
                     div()
@@ -749,17 +908,11 @@ impl LayoutsTab {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_color(color)
-                                .child(message),
-                        )
+                        .child(div().flex_1().min_w(px(0.0)).child(message))
                         .when(!details.is_empty(), |row| {
                             row.child(
                                 Button::new("layout-status-details")
-                                    .ghost()
+                                    .custom(button)
                                     .small()
                                     .label(if self.details_open {
                                         "Hide details"
@@ -775,7 +928,7 @@ impl LayoutsTab {
                         .when(!self.model.is_busy(), |row| {
                             row.child(
                                 Button::new("layout-status-close")
-                                    .ghost()
+                                    .custom(button)
                                     .small()
                                     .label("×")
                                     .tooltip("Dismiss")
@@ -797,7 +950,6 @@ impl LayoutsTab {
                             .flex_col()
                             .gap_1()
                             .text_xs()
-                            .text_color(HideIconsTheme::text_supporting())
                             .children(
                                 details
                                     .iter()
@@ -838,7 +990,7 @@ impl LayoutsTab {
                 Button::new("new-layout-profile")
                     .primary()
                     .small()
-                    .label("Save current layout")
+                    .label("New layout")
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.layouts.model.begin_create();
@@ -874,6 +1026,9 @@ impl LayoutsTab {
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
+                // Reaches into the page margin, so the scrollbar sits there and the cards line up
+                // with everything above them.
+                .mr(rems(-1.0))
                 .child(
                     div()
                         .id("saved-layouts-list")
@@ -956,6 +1111,59 @@ impl LayoutsTab {
                 ),
         };
 
+        let name = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    // Not truncate(): gpui keeps the unshortened text when wrapping is off and the
+                    // width is flexible.
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(summary.name.clone()),
+            )
+            .child(div().flex_shrink_0().child({
+                let id = id.to_owned();
+                let name = summary.name.clone();
+                Button::new(SharedString::from(format!("layout-rename-{id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::empty().path(PENCIL))
+                    .tooltip("Rename")
+                    .disabled(self.model.is_busy())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.layouts.model.begin_rename(&id);
+                        this.layouts.rename_input.update(cx, |input, cx| {
+                            input.set_value(name.clone(), window, cx);
+                            input.focus(window, cx);
+                        });
+                        cx.notify();
+                    }))
+            }));
+        let contents = || {
+            div()
+                .truncate()
+                .text_xs()
+                .text_color(HideIconsTheme::text_supporting())
+                .child(describe_contents(summary))
+        };
+        let heading = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(name)
+                    .child(contents()),
+            )
+            .child(div().flex_shrink_0().child(actions));
+
         div()
             .flex_shrink_0()
             .flex()
@@ -970,35 +1178,12 @@ impl LayoutsTab {
                 HideIconsTheme::border()
             })
             .bg(HideIconsTheme::surface())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    // Not truncate(): gpui keeps the unshortened text when
-                                    // wrapping is off and the width is flexible.
-                                    .line_clamp(1)
-                                    .text_ellipsis()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(summary.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(HideIconsTheme::text_supporting())
-                                    .child(describe_contents(summary)),
-                            ),
-                    )
-                    .child(div().flex_shrink_0().child(actions)),
-            )
+            .child(if self.model.renaming() == Some(id) {
+                // Keeps this line so that the cards below barely move.
+                div().child(self.render_rename(cx)).child(contents())
+            } else {
+                heading
+            })
             .children(blocked.map(|reason| {
                 div()
                     .text_xs()
@@ -1019,6 +1204,44 @@ impl LayoutsTab {
                         })),
                 )
             })
+    }
+
+    /// Takes the place of a card's name and actions while the name is being edited.
+    fn render_rename(&self, cx: &mut Context<SettingsView>) -> Div {
+        let busy = self.model.is_busy();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                this.layouts.model.cancel_rename();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(Input::new(&self.rename_input).small()),
+            )
+            .child(
+                Button::new("save-layout-name")
+                    .primary()
+                    .small()
+                    .label("Save")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| save_rename(this, cx))),
+            )
+            .child(
+                Button::new("cancel-layout-name")
+                    .ghost()
+                    .small()
+                    .label("Cancel")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.layouts.model.cancel_rename();
+                        cx.notify();
+                    })),
+            )
     }
 
     /// A button that runs `action`, asking for confirmation first when it needs one.
@@ -1054,8 +1277,18 @@ impl LayoutsTab {
             .gap_4()
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Save current layout"),
+                    .flex()
+                    .flex_col()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("New layout"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(HideIconsTheme::text_supporting())
+                            .child(
+                                "Saves how everything is arranged right now. \
+                                 Your other layouts stay as they are.",
+                            ),
+                    ),
             )
             .child(Input::new(&self.name_input))
             .child(
@@ -1209,6 +1442,17 @@ fn save_new_layout(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
     model.set_create_name(name);
     match model.save_create(view.settings.experimental_dpi_restore) {
         Ok(command) => view.send_layout_command(command),
+        Err(error) => model.set_local_error(error.message),
+    }
+    cx.notify();
+}
+
+fn save_rename(view: &mut SettingsView, cx: &mut Context<SettingsView>) {
+    let name = view.layouts.rename_input.read(cx).value().to_string();
+    let model = &mut view.layouts.model;
+    match model.save_rename(&name) {
+        Ok(Some(command)) => view.send_layout_command(command),
+        Ok(None) => model.cancel_rename(),
         Err(error) => model.set_local_error(error.message),
     }
     cx.notify();

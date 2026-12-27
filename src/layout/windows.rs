@@ -5,6 +5,8 @@ use super::{
     ExactPlacement, MonitorFingerprint, Rect, RestoreReport, SkippedWindow, WindowGeometry,
     WindowIdentity, WindowSnapshot,
 };
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fmt;
 use std::mem::size_of;
 use std::thread;
@@ -159,7 +161,6 @@ impl LiveWindow {
 pub enum MatchOutcome {
     Matched { current_index: usize },
     Missing,
-    Ambiguous,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,126 +264,139 @@ pub fn revalidated_window_identity_matches(
         && same_executable_and_class(expected, revalidated)
 }
 
-pub fn match_windows(saved: &[WindowIdentity], current: &[WindowIdentity]) -> Vec<MatchOutcome> {
-    let mut outcomes = vec![None; saved.len()];
-    let mut used_current = vec![false; current.len()];
-    resolve_global_tier(
-        saved,
-        current,
-        &mut outcomes,
-        &mut used_current,
-        |saved, candidate| {
-            saved.hwnd_hint != 0
-                && saved.process_id != 0
-                && saved.process_creation_hint != 0
-                && candidate.hwnd_hint == saved.hwnd_hint
-                && candidate.process_id == saved.process_id
-                && candidate.process_creation_hint == saved.process_creation_hint
-        },
-    );
-    resolve_global_tier(
-        saved,
-        current,
-        &mut outcomes,
-        &mut used_current,
-        |saved, candidate| {
-            same_executable_and_class(saved, candidate) && candidate.title == saved.title
-        },
-    );
-
-    let mut processed = vec![false; saved.len()];
-    for saved_index in 0..saved.len() {
-        if outcomes[saved_index].is_some() || processed[saved_index] {
-            continue;
-        }
-        let group: Vec<_> = (saved_index..saved.len())
-            .filter(|index| {
-                outcomes[*index].is_none()
-                    && identity_group_key(&saved[*index]) == identity_group_key(&saved[saved_index])
-            })
-            .collect();
-        for index in &group {
-            processed[*index] = true;
-        }
-        let candidates: Vec<_> = current
-            .iter()
-            .enumerate()
-            .filter(|(index, candidate)| {
-                !used_current[*index] && same_executable_and_class(&saved[saved_index], candidate)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        match (group.len(), candidates.len()) {
-            (1, 1) => {
-                outcomes[group[0]] = Some(MatchOutcome::Matched {
-                    current_index: candidates[0],
-                });
-                used_current[candidates[0]] = true;
-            }
-            (_, 0) => {
-                for index in group {
-                    outcomes[index] = Some(MatchOutcome::Missing);
-                }
-            }
-            _ => {
-                for index in group {
-                    outcomes[index] = Some(MatchOutcome::Ambiguous);
-                }
-            }
-        }
-    }
-
-    outcomes
-        .into_iter()
-        .map(|outcome| outcome.unwrap_or(MatchOutcome::Missing))
-        .collect()
+/// How well an open window fits a saved one; later fields only break ties in earlier ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MatchStrength {
+    same_instance: bool,
+    same_title: bool,
+    same_installation: bool,
+    shared_title_words: usize,
 }
 
-fn resolve_global_tier<F>(
-    saved: &[WindowIdentity],
-    current: &[WindowIdentity],
-    outcomes: &mut [Option<MatchOutcome>],
-    used_current: &mut [bool],
-    predicate: F,
-) where
-    F: Fn(&WindowIdentity, &WindowIdentity) -> bool,
-{
-    let candidates: Vec<Vec<usize>> = saved
-        .iter()
-        .enumerate()
-        .map(|(saved_index, saved_identity)| {
-            if outcomes[saved_index].is_some() {
-                return Vec::new();
+/// Pairs each saved window with a different open window of the same app, best fits first.
+///
+/// Titles only help choose between several windows of one app. They follow whatever the app is
+/// showing, so a changed title never means that the app is closed.
+pub fn match_windows(saved: &[WindowIdentity], current: &[WindowIdentity]) -> Vec<MatchOutcome> {
+    let mut pairs = Vec::new();
+    for (saved_index, saved_window) in saved.iter().enumerate() {
+        for (current_index, current_window) in current.iter().enumerate() {
+            if let Some(strength) = match_strength(saved_window, current_window) {
+                pairs.push((strength, saved_index, current_index));
             }
-            current
-                .iter()
-                .enumerate()
-                .filter(|(current_index, current_identity)| {
-                    !used_current[*current_index] && predicate(saved_identity, current_identity)
-                })
-                .map(|(current_index, _)| current_index)
-                .collect()
-        })
-        .collect();
-    let mut claims = vec![0usize; current.len()];
-    for edges in &candidates {
-        for current_index in edges {
-            claims[*current_index] += 1;
         }
     }
-    for (saved_index, edges) in candidates.into_iter().enumerate() {
-        if outcomes[saved_index].is_some() || edges.is_empty() {
-            continue;
-        }
-        if edges.len() == 1 && claims[edges[0]] == 1 {
-            outcomes[saved_index] = Some(MatchOutcome::Matched {
-                current_index: edges[0],
-            });
-            used_current[edges[0]] = true;
-        } else {
-            outcomes[saved_index] = Some(MatchOutcome::Ambiguous);
+    // Equal fits fall back to window handles so that enumeration order never changes the result.
+    pairs.sort_by_key(|(strength, saved_index, current_index)| {
+        (
+            Reverse(*strength),
+            saved[*saved_index].hwnd_hint,
+            current[*current_index].hwnd_hint,
+        )
+    });
+
+    let mut outcomes = vec![MatchOutcome::Missing; saved.len()];
+    let mut used_current = vec![false; current.len()];
+    for (_, saved_index, current_index) in pairs {
+        if outcomes[saved_index] == MatchOutcome::Missing && !used_current[current_index] {
+            outcomes[saved_index] = MatchOutcome::Matched { current_index };
+            used_current[current_index] = true;
         }
     }
+    outcomes
+}
+
+fn match_strength(saved: &WindowIdentity, current: &WindowIdentity) -> Option<MatchStrength> {
+    let same_instance = saved.hwnd_hint != 0
+        && saved.process_id != 0
+        && saved.process_creation_hint != 0
+        && saved.hwnd_hint == current.hwnd_hint
+        && saved.process_id == current.process_id
+        && saved.process_creation_hint == current.process_creation_hint;
+    let same_title = saved.title == current.title;
+    if !same_instance && !(is_same_app(saved, current) && (same_title || !hosts_many_apps(saved))) {
+        return None;
+    }
+    Some(MatchStrength {
+        same_instance,
+        same_title,
+        same_installation: saved
+            .executable_path
+            .eq_ignore_ascii_case(&current.executable_path),
+        shared_title_words: title_words(&saved.title)
+            .intersection(&title_words(&current.title))
+            .count(),
+    })
+}
+
+fn is_same_app(first: &WindowIdentity, second: &WindowIdentity) -> bool {
+    without_versions(&first.executable_path) == without_versions(&second.executable_path)
+        && stable_class_name(&first.class_name) == stable_class_name(&second.class_name)
+}
+
+/// Every Store app shown by this program has the same path and class, so only the title, which is
+/// the app's name, tells them apart.
+fn hosts_many_apps(window: &WindowIdentity) -> bool {
+    window
+        .executable_path
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+}
+
+/// Replaces dotted version numbers, because many apps install every update into a new folder such
+/// as `Discord\app-1.0.9012`.
+fn without_versions(path: &str) -> String {
+    let path = path.to_lowercase();
+    let mut result = String::with_capacity(path.len());
+    let mut rest = path.as_str();
+    while let Some(start) = rest.find(|character: char| character.is_ascii_digit()) {
+        result.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(|character: char| !character.is_ascii_digit() && character != '.')
+            .unwrap_or(rest.len());
+        let number = rest[..end].trim_end_matches('.');
+        result.push_str(if number.contains('.') { "*" } else { number });
+        rest = &rest[number.len()..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Drops the parts of a window class that some UI toolkits generate anew for each launch or
+/// toolkit version.
+fn stable_class_name(class_name: &str) -> String {
+    let class_name = class_name.to_lowercase();
+    if class_name.starts_with("hwndwrapper[") {
+        // WPF: HwndWrapper[<app>;<thread>;<random GUID>]
+        if let Some((stable, _)) = class_name.rsplit_once(';') {
+            return stable.into();
+        }
+    } else if class_name.starts_with("windowsforms") {
+        // Windows Forms: WindowsForms10.Window.8.app.0.<hash>
+        if let Some((stable, _)) = class_name.split_once(".app.") {
+            return stable.into();
+        }
+    } else if class_name.starts_with("afx:") {
+        // MFC: Afx:<module address>:<style>:...
+        return "afx:".into();
+    } else if let Some(versioned) = class_name.strip_prefix("qt") {
+        // Qt: Qt<version>QWindowIcon
+        return format!(
+            "qt{}",
+            versioned.trim_start_matches(|character: char| character.is_ascii_digit())
+        );
+    }
+    class_name
+}
+
+fn title_words(title: &str) -> HashSet<String> {
+    title
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 pub fn workspace_to_screen(rect: Rect, monitor: &LiveMonitor) -> Result<Rect, WindowError> {
@@ -649,14 +663,6 @@ pub fn restore_window_snapshots<B: WindowRestoreIo>(
             MatchOutcome::Matched { current_index } => current_index,
             MatchOutcome::Missing => {
                 skip(&mut report, saved_window, MISSING_WINDOW_REASON);
-                continue;
-            }
-            MatchOutcome::Ambiguous => {
-                skip(
-                    &mut report,
-                    saved_window,
-                    "matching open window is ambiguous",
-                );
                 continue;
             }
         };

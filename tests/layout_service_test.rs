@@ -455,6 +455,79 @@ fn layout_service_create_and_update_capture_only_the_profile_scope() {
 }
 
 #[test]
+fn layout_service_keeps_several_layouts_and_renames_only_the_chosen_one() {
+    let temp = TempStore::new();
+    let windows = FakeWindow::default();
+    for serial in ["A", "B"] {
+        windows
+            .0
+            .lock()
+            .unwrap()
+            .captures
+            .push_back(Ok(vec![window(serial)]));
+    }
+    let (events, emit) = event_log();
+    let mut store = LayoutProfileStore::default();
+    store.profiles.push(profile(
+        "desk",
+        ProfileScope::DisplaysAndWindows,
+        topology(vec![entry("A", 0, true)]),
+    ));
+    store.armed_profile_id = Some("desk".into());
+    let mut worker = LayoutWorker::new(
+        store.clone(),
+        temp.path.clone(),
+        FakeDisplay::default(),
+        windows,
+        ManualClock::default(),
+        emit,
+    );
+    for name in ["Work", "Games"] {
+        worker.handle_command(LayoutCommand::CreateProfile {
+            name: name.into(),
+            scope: ProfileScope::WindowsOnly,
+            experimental_dpi: false,
+        });
+    }
+    let before = LayoutProfileStore::load_from(&temp.path).unwrap();
+    assert_eq!(before.profiles.len(), 3);
+
+    worker.handle_command(LayoutCommand::RenameProfile {
+        profile_id: "desk".into(),
+        name: "  Home desk ".into(),
+    });
+
+    let mut expected = before;
+    expected.profiles[0].name = "Home desk".into();
+    let saved = LayoutProfileStore::load_from(&temp.path).unwrap();
+    assert_eq!(saved, expected, "only the name may change");
+    assert_eq!(saved.armed_profile_id.as_deref(), Some("desk"));
+
+    for (profile_id, name) in [("desk", " "), ("missing", "Name")] {
+        worker.handle_command(LayoutCommand::RenameProfile {
+            profile_id: profile_id.into(),
+            name: name.into(),
+        });
+    }
+    assert_eq!(LayoutProfileStore::load_from(&temp.path).unwrap(), expected);
+    let failures = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LayoutEvent::OperationFinished {
+                    operation: LayoutOperation::RenameProfile { .. },
+                    result: Err(_),
+                }
+            )
+        })
+        .count();
+    assert_eq!(failures, 2);
+}
+
+#[test]
 fn layout_service_rejects_arming_window_only_and_survives_command_errors() {
     let temp = TempStore::new();
     let display = FakeDisplay::default();
