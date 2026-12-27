@@ -1,5 +1,6 @@
 use std::sync::{mpsc, Arc, Mutex};
 
+use crate::layout::service::{LayoutCommandSender, LayoutEvent};
 use crate::settings::Settings;
 
 /// Current visibility state of desktop icons.
@@ -23,6 +24,13 @@ pub enum AppEvent {
     /// Taskbar hotkey registration failed - conflict detected.
     TaskbarHotkeyConflict(crate::settings::HotkeyBinding),
     NativeToggleDetected,
+    Layout(LayoutEvent),
+}
+
+impl From<LayoutEvent> for AppEvent {
+    fn from(event: LayoutEvent) -> Self {
+        Self::Layout(event)
+    }
 }
 
 /// Per-icon data captured from the desktop listview.
@@ -54,7 +62,9 @@ pub struct AppState {
     pub snapshot: Option<DesktopSnapshot>,
     pub listview_hwnd: Option<isize>,
     pub gpui_tx: mpsc::Sender<AppEvent>,
-    /// HWND of the WinAPI background thread's message-only window.
+    /// Command-only access to the dedicated layout worker.
+    pub layout_tx: Option<LayoutCommandSender>,
+    /// HWND of the WinAPI background thread's unshown top-level notification window.
     /// Set by the WinAPI thread after creation; used by GPUI thread to post messages.
     pub winapi_hwnd: Option<isize>,
 }
@@ -71,6 +81,7 @@ impl AppState {
             snapshot: None,
             listview_hwnd: None,
             gpui_tx: tx,
+            layout_tx: None,
             winapi_hwnd: None,
         }))
     }

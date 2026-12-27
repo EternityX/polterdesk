@@ -2,14 +2,12 @@ use crate::app_state::{DesktopSnapshot, IconPosition};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, OpenProcess,
+    OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowThreadProcessId, SendMessageW,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SendMessageW};
 
 const LVM_FIRST: u32 = 0x1000;
 const LVM_GETITEMCOUNT: u32 = LVM_FIRST + 4;
@@ -149,7 +147,12 @@ pub fn save_snapshot(listview: HWND) -> Option<DesktopSnapshot> {
             positions.push(IconPosition {
                 index: i,
                 point: (local_pt.x, local_pt.y),
-                bounds: (local_rect.left, local_rect.top, local_rect.right, local_rect.bottom),
+                bounds: (
+                    local_rect.left,
+                    local_rect.top,
+                    local_rect.right,
+                    local_rect.bottom,
+                ),
             });
         }
 

@@ -36,6 +36,16 @@ impl HideIconsTheme {
         rgb(0x74c7ec).into()
     }
 
+    /// Danger: Catppuccin Mocha red #f38ba8
+    pub fn danger() -> gpui::Hsla {
+        rgb(0xf38ba8).into()
+    }
+
+    /// Warning: Catppuccin Mocha yellow #f9e2af
+    pub fn warning() -> gpui::Hsla {
+        rgb(0xf9e2af).into()
+    }
+
     /// Text primary: Catppuccin Mocha text #cdd6f4
     pub fn text_primary() -> gpui::Hsla {
         rgb(0xcdd6f4).into()
@@ -44,6 +54,11 @@ impl HideIconsTheme {
     /// Text secondary: Catppuccin Mocha overlay0 #6c7086
     pub fn text_secondary() -> gpui::Hsla {
         rgb(0x6c7086).into()
+    }
+
+    /// Supporting text that must stay readable on a surface: Catppuccin Mocha subtext0 #a6adc8
+    pub fn text_supporting() -> gpui::Hsla {
+        rgb(0xa6adc8).into()
     }
 }
 
@@ -59,6 +74,8 @@ pub fn apply_theme(cx: &mut gpui::App) {
                 let theme = Theme::global_mut(cx);
                 theme.dark_theme = rc_config.clone();
                 theme.apply_config(&rc_config);
+                // The theme's own color for a switch that is off is invisible on our surfaces.
+                theme.switch = rgb(0x585b70).into();
                 break;
             }
         }

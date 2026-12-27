@@ -50,6 +50,28 @@ fn default_settings_has_ctrl_alt_h() {
 }
 
 #[test]
+fn restore_maximized_windows_defaults_off_for_older_settings_json() {
+    let settings: Settings =
+        serde_json::from_str(r#"{"hotkey":null,"start_with_windows":false,"theme_mode":"dark"}"#)
+            .unwrap();
+
+    assert!(!settings.restore_maximized_windows);
+}
+
+#[test]
+fn restore_maximized_windows_round_trips_when_enabled() {
+    let settings = Settings {
+        restore_maximized_windows: true,
+        ..Settings::default()
+    };
+
+    let json = serde_json::to_string(&settings).unwrap();
+    let restored: Settings = serde_json::from_str(&json).unwrap();
+
+    assert!(restored.restore_maximized_windows);
+}
+
+#[test]
 fn malformed_json_returns_defaults() {
     let path = temp_settings_path();
     std::fs::write(&path, "not valid json!!!").unwrap();

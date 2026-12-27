@@ -1,4 +1,6 @@
 pub mod hotkey_input;
+pub mod icons;
+pub mod layouts_tab;
 pub mod settings_window;
 pub mod theme;
 
@@ -6,7 +8,14 @@ use crate::app_state::{AppEvent, SharedState};
 use crate::settings::{CloseBehavior, MinimizeBehavior, Settings};
 use gpui::*;
 use settings_window::SettingsView;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc;
+
+pub struct SettingsWindow {
+    pub handle: AnyWindowHandle,
+    pub view: Entity<SettingsView>,
+}
 
 /// Helper to extract the HWND from a GPUI Window and call a closure with it.
 fn with_hwnd(window: &Window, f: impl FnOnce(windows::Win32::Foundation::HWND)) {
@@ -18,16 +27,18 @@ fn with_hwnd(window: &Window, f: impl FnOnce(windows::Win32::Foundation::HWND)) 
 }
 
 /// Opens the settings window.
-/// Returns the window handle for later re-show.
+/// Returns both the window handle and settings entity for re-showing and event updates.
 pub fn open_settings(
     cx: &mut App,
     settings: Settings,
     event_tx: mpsc::Sender<AppEvent>,
     state: SharedState,
-) -> Option<AnyWindowHandle> {
+) -> Option<SettingsWindow> {
     let close_state = state.clone();
     let close_tx = event_tx.clone();
-    let bounds = Bounds::centered(None, size(px(530.0), px(405.0)), cx);
+    let bounds = Bounds::centered(None, size(px(680.0), px(560.0)), cx);
+    let view_slot = Rc::new(RefCell::new(None));
+    let opened_view = view_slot.clone();
     let window_handle = cx
         .open_window(
             WindowOptions {
@@ -75,13 +86,21 @@ pub fn open_settings(
                     }
                 });
 
-                let view = cx.new(|cx| SettingsView::new(settings, event_tx, state, cx));
+                let view = cx.new(|cx| SettingsView::new(settings, event_tx, state, window, cx));
+                opened_view.replace(Some(view.clone()));
                 cx.new(|cx| gpui_component::Root::new(view.clone(), window, cx))
             },
         )
         .ok();
 
-    window_handle.map(|h| h.into())
+    let view = view_slot.borrow_mut().take();
+    match (window_handle, view) {
+        (Some(handle), Some(view)) => Some(SettingsWindow {
+            handle: handle.into(),
+            view,
+        }),
+        _ => None,
+    }
 }
 
 /// Checks if the window is minimized. Depending on settings, either leaves it

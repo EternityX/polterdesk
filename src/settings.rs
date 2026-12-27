@@ -101,6 +101,12 @@ pub struct Settings {
     /// Persisted original taskbar state for crash recovery; cleared after restore.
     #[serde(default)]
     pub taskbar_original_state: Option<u32>,
+    /// Enables the opt-in, unsupported DPI restoration backend for layout profiles.
+    #[serde(default)]
+    pub experimental_dpi_restore: bool,
+    /// Allows documented maximized-state restoration even though it may activate or reorder windows.
+    #[serde(default)]
+    pub restore_maximized_windows: bool,
 }
 
 fn default_true() -> bool {
@@ -123,6 +129,8 @@ impl Default for Settings {
             close_behavior: CloseBehavior::Tray,
             taskbar_hotkey: None,
             taskbar_original_state: None,
+            experimental_dpi_restore: false,
+            restore_maximized_windows: false,
         }
     }
 }

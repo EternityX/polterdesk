@@ -4118,7 +4118,7 @@ checksum = "5da3b0203fd7ee5720aa0b5e790b591aa5d3f41c3ed2c34a3a393382198af2f7"
 
 [[package]]
 name = "polterdesk"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -4129,6 +4129,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2",
  "windows 0.61.3",
 ]
 

@@ -1,8 +1,11 @@
 use crate::app_state::{AppEvent, SharedState};
+use crate::layout::service::{LayoutCommand, LayoutEvent};
 use crate::settings::{
     CloseBehavior, HotkeyBinding, MinimizeBehavior, Modifier, Settings, VirtualKey,
 };
+use crate::ui::layouts_tab::LayoutsTab;
 use crate::ui::theme::HideIconsTheme;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::link::Link;
 use gpui_component::radio::RadioGroup;
@@ -16,13 +19,15 @@ enum SettingsTab {
     Icons,
     Taskbar,
     System,
+    Layouts,
     About,
 }
 
-const TAB_ORDER: [SettingsTab; 4] = [
+const TAB_ORDER: [SettingsTab; 5] = [
     SettingsTab::Icons,
     SettingsTab::Taskbar,
     SettingsTab::System,
+    SettingsTab::Layouts,
     SettingsTab::About,
 ];
 
@@ -35,6 +40,7 @@ pub struct SettingsView {
     hotkey_focus: FocusHandle,
     taskbar_hotkey_focus: FocusHandle,
     active_tab: SettingsTab,
+    pub(crate) layouts: LayoutsTab,
     state: SharedState,
     #[allow(dead_code)]
     event_tx: mpsc::Sender<AppEvent>,
@@ -45,7 +51,8 @@ impl SettingsView {
         settings: Settings,
         event_tx: mpsc::Sender<AppEvent>,
         state: SharedState,
-        cx: &mut App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
             settings,
@@ -56,6 +63,7 @@ impl SettingsView {
             hotkey_focus: cx.focus_handle(),
             taskbar_hotkey_focus: cx.focus_handle(),
             active_tab: SettingsTab::Icons,
+            layouts: LayoutsTab::new(window, cx),
             state,
             event_tx,
         }
@@ -142,7 +150,7 @@ impl SettingsView {
 
     /// Persists settings to disk, syncs shared state, updates startup, and
     /// re-registers hotkeys on the WinAPI thread.
-    fn apply_settings(&mut self) {
+    pub(crate) fn apply_settings(&mut self) {
         let _ = self.settings.save();
         crate::startup::set_startup(self.settings.start_with_windows);
 
@@ -166,8 +174,40 @@ impl SettingsView {
         }
     }
 
+    pub fn handle_layout_event(&mut self, event: LayoutEvent, cx: &mut Context<Self>) {
+        if let Some(dismissal) = self.layouts.apply_event(event) {
+            cx.spawn(async move |view, cx| {
+                Timer::after(dismissal.delay()).await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.layouts.model.dismiss_status(dismissal.revision()) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn send_layout_command(&mut self, command: LayoutCommand) {
+        let sender = self.state.lock().unwrap().layout_tx.clone();
+        match sender {
+            Some(sender) => match sender.send(command.clone()) {
+                Ok(()) => self.layouts.model.mark_command_sent(&command),
+                Err(_) => self
+                    .layouts
+                    .model
+                    .set_local_error("Layouts stopped working. Restart Polterdesk to fix it."),
+            },
+            None => self
+                .layouts
+                .model
+                .set_local_error("Layouts couldn't start. Restart Polterdesk to try again."),
+        }
+    }
+
     /// Renders a toggle switch with a label.
-    fn render_toggle(
+    pub(crate) fn render_toggle(
         id: &str,
         enabled: bool,
         label: &str,
@@ -378,9 +418,7 @@ impl SettingsView {
                                 cx.notify();
                                 return;
                             }
-                            if let Some(binding) =
-                                SettingsView::parse_keystroke(&event.keystroke)
-                            {
+                            if let Some(binding) = SettingsView::parse_keystroke(&event.keystroke) {
                                 this.capturing_taskbar_hotkey = false;
                                 // Validate: must differ from icon hotkey
                                 if this.settings.hotkey.as_ref() == Some(&binding) {
@@ -508,22 +546,24 @@ impl SettingsView {
                         .rounded_sm(),
                 )
                 .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Polterdesk"),
-                    )
-                    .child(
-                        div()
-                            .text_color(HideIconsTheme::text_secondary())
-                            .text_sm()
-                            .child("Toggle desktop icon visibility via hotkey or double-click."),
-                    ),
-            );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .child("Polterdesk"),
+                        )
+                        .child(
+                            div()
+                                .text_color(HideIconsTheme::text_secondary())
+                                .text_sm()
+                                .child(
+                                    "Toggle desktop icon visibility via hotkey or double-click.",
+                                ),
+                        ),
+                );
 
             let links = div()
                 .flex()
@@ -540,22 +580,11 @@ impl SettingsView {
                         .child("GitHub"),
                 );
 
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(header)
-                    .child(links),
-            );
+            content = content.child(div().flex().flex_col().gap_2().child(header).child(links));
         }
 
         // Separator
-        content = content.child(
-            div()
-                .h(px(1.0))
-                .bg(HideIconsTheme::border()),
-        );
+        content = content.child(div().h(px(1.0)).bg(HideIconsTheme::border()));
 
         // Licenses section
         content = content.child(
@@ -623,10 +652,29 @@ impl Render for SettingsView {
             .unwrap_or(0);
 
         let tab_content = match self.active_tab {
-            SettingsTab::Icons => self.render_icons_tab(cx),
-            SettingsTab::Taskbar => self.render_taskbar_tab(cx),
-            SettingsTab::System => self.render_system_tab(cx),
-            SettingsTab::About => self.render_about_tab(cx),
+            SettingsTab::Icons => self.render_icons_tab(cx).into_any_element(),
+            SettingsTab::Taskbar => self.render_taskbar_tab(cx).into_any_element(),
+            SettingsTab::System => self.render_system_tab(cx).into_any_element(),
+            SettingsTab::Layouts => self.layouts.render(
+                self.settings.experimental_dpi_restore,
+                self.settings.restore_maximized_windows,
+                cx,
+            ),
+            SettingsTab::About => self.render_about_tab(cx).into_any_element(),
+        };
+        let settings_content = div().id("settings-content").flex_1().min_h(px(0.0)).p_4();
+        let settings_content = if self.active_tab == SettingsTab::Layouts {
+            settings_content
+                // Keeps the list clear of the version number.
+                .pb_8()
+                .overflow_hidden()
+                .child(tab_content)
+                .into_any_element()
+        } else {
+            settings_content
+                .overflow_y_scrollbar()
+                .child(tab_content)
+                .into_any_element()
         };
 
         div()
@@ -636,26 +684,6 @@ impl Render for SettingsView {
             .text_color(HideIconsTheme::text_primary())
             .flex()
             .flex_col()
-            // Tip alert
-            .child({
-                let tip = if self.settings.hide_taskbar_with_icons {
-                    "Double-click on your desktop to toggle visibility of icons and taskbar."
-                } else {
-                    "Double-click on your desktop to toggle visibility of icons."
-                };
-                div()
-                    .mx_4()
-                    .mt_4()
-                    .px_3()
-                    .py_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(HideIconsTheme::border())
-                    .bg(HideIconsTheme::surface())
-                    .text_color(HideIconsTheme::primary())
-                    .text_sm()
-                    .child(tip)
-            })
             // Tab bar
             .child(
                 div().px_4().pt_3().child(
@@ -672,18 +700,35 @@ impl Render for SettingsView {
                         .child(Tab::new().flex_1().label("Icons"))
                         .child(Tab::new().flex_1().label("Taskbar"))
                         .child(Tab::new().flex_1().label("System"))
+                        .child(Tab::new().flex_1().label("Layouts"))
                         .child(Tab::new().flex_1().label("About")),
                 ),
             )
+            // Tip, on every tab except Layouts, which needs the room. It sits below the tabs so that
+            // they stay put when switching.
+            .when(self.active_tab != SettingsTab::Layouts, |view| {
+                let tip = if self.settings.hide_taskbar_with_icons {
+                    "Double-click on your desktop to toggle visibility of icons and taskbar."
+                } else {
+                    "Double-click on your desktop to toggle visibility of icons."
+                };
+                view.child(
+                    div()
+                        .mx_4()
+                        .mt_4()
+                        .px_3()
+                        .py_2()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(HideIconsTheme::border())
+                        .bg(HideIconsTheme::surface())
+                        .text_color(HideIconsTheme::primary())
+                        .text_sm()
+                        .child(tip),
+                )
+            })
             // Scrollable content area
-            .child(
-                div()
-                    .id("settings-content")
-                    .flex_1()
-                    .p_4()
-                    .overflow_y_scrollbar()
-                    .child(tab_content),
-            )
+            .child(settings_content)
             // Version number (absolute bottom-right)
             .child(
                 div()

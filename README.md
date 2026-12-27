@@ -14,7 +14,6 @@
   <a href="https://github.com/EternityX/polterdesk/issues">Report a Bug</a>
 </p>
 
-
 <div align="center">
 
 [![CI](https://github.com/EternityX/polterdesk/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/EternityX/polterdesk/actions/workflows/ci.yml)
@@ -28,7 +27,7 @@
   <img src="https://github.com/EternityX/polterdesk/blob/master/assets/image.png" alt="Polterdesk" width="512" height="512" />
 </p>
 
-Inspired by [Stardock Fences'](https://www.stardock.com/products/fences/) double-click to hide/show desktop icons feature. **Polterdesk** is a lightweight, open-source, and most importantly, free alternative to that feature.
+The double-click to hide/show desktop icons functionality was inspired by [Stardock Fences'](https://www.stardock.com/products/fences/). **Polterdesk** is a lightweight, open-source, and most importantly, free alternative to that feature with some additional helpful features.
 
 ## Features
 
@@ -36,6 +35,7 @@ Inspired by [Stardock Fences'](https://www.stardock.com/products/fences/) double
 - **Global hotkey** (default `Ctrl+Alt+H`) works from any application
 - **Taskbar auto-hide** toggles alongside icons (configurable)
 - **Click blocking** prevents accidentally opening files when icons are hidden
+- **Layouts** save where your windows and monitors are and put them back with one click
 - **Tray icon** with right-click menu for quick access
 
 ## Requirements
@@ -58,14 +58,26 @@ Right-click the tray icon and select **Open** (or single-click) to access settin
 - **Start with Windows** - launch automatically on login
 - **Also hide taskbar** - toggle the taskbar alongside icons
 
+### Layouts
+
+A layout remembers where your windows and monitors are so you can put them back later and can even
+restore a layout by itself after a display change, for example when you dock a laptop.
+
+- **Windows and monitors** - monitors are arranged first, then windows are put back
+- **Only windows** - position, size, and minimized or maximized state of the windows that are open
+- **Only monitors** - resolution, orientation, refresh rate, main display, and arrangement
+
+Save as many layouts as you like, for example one for work and one for gaming.
+
 ### Planned
+
 - macOS support
 
 ## Building from Source
 
 ### Prerequisites
 
-- Rust stable (>= 1.85) with `x86_64-pc-windows-msvc` target
+- Rust stable (>= 1.88) with `x86_64-pc-windows-msvc` target
 - Visual Studio Build Tools 2022 (MSVC v143)
 - Windows SDK 10.0.22621.0+
 
@@ -80,8 +92,17 @@ The binary is at `target\release\polterdesk.exe`.
 ### Run Tests
 
 ```powershell
-cargo test --lib          # unit tests
-cargo test                # all tests (requires Windows desktop)
+cargo test --test unit                         # pure automated tests used by CI
+cargo test --test manual_layout_integration -- --list  # list ignored manual scenarios
+```
+
+Run a manual scenario by its exact test name without setting the acknowledgement variable first;
+the failed run prints its checklist. After completing and verifying those steps, rerun it with the
+case ID shown in the failure message. For example:
+
+```powershell
+$env:POLTERDESK_MANUAL_LAYOUT_CASE = "same_layout_noop"
+cargo test --test manual_layout_integration manual_same_layout_noop -- --ignored --nocapture --test-threads=1
 ```
 
 ## License

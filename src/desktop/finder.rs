@@ -1,8 +1,8 @@
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, FindWindowW, GetClassNameW, SendMessageW,
 };
-use windows::core::PCWSTR;
 
 /// Locates the SysListView32 that hosts desktop icons.
 ///
@@ -13,10 +13,7 @@ use windows::core::PCWSTR;
 pub fn find_desktop_listview() -> Option<HWND> {
     unsafe {
         // SAFETY: FindWindowW with known class names; no aliasing or lifetime concerns.
-        let progman = FindWindowW(
-            &windows::core::HSTRING::from("Progman"),
-            PCWSTR::null(),
-        ).ok()?;
+        let progman = FindWindowW(&windows::core::HSTRING::from("Progman"), PCWSTR::null()).ok()?;
 
         // SAFETY: Progman is a well-known shell window. This undocumented message
         // ensures the WorkerW hierarchy is spawned (used by animated wallpapers).
@@ -28,7 +25,8 @@ pub fn find_desktop_listview() -> Option<HWND> {
             None,
             &windows::core::HSTRING::from("WorkerW"),
             PCWSTR::null(),
-        ).ok();
+        )
+        .ok();
 
         while let Some(ww) = worker_w {
             if let Ok(listview) = FindWindowExW(
@@ -45,7 +43,8 @@ pub fn find_desktop_listview() -> Option<HWND> {
                 Some(ww),
                 &windows::core::HSTRING::from("WorkerW"),
                 PCWSTR::null(),
-            ).ok();
+            )
+            .ok();
         }
 
         // Windows 11 fallback: SysListView32 may be a direct child of Progman
