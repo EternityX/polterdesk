@@ -29,6 +29,10 @@ pub enum LayoutCommand {
         profile_id: String,
         experimental_dpi: bool,
     },
+    RenameProfile {
+        profile_id: String,
+        name: String,
+    },
     RestoreProfile {
         profile_id: String,
         experimental_dpi: bool,
@@ -85,6 +89,7 @@ impl LayoutCommandSender {
 pub enum LayoutOperation {
     CreateProfile,
     UpdateProfile { profile_id: String },
+    RenameProfile { profile_id: String },
     RestoreProfile { profile_id: String, automatic: bool },
     DeleteProfile { profile_id: String },
     ArmProfile { profile_id: Option<String> },
@@ -117,6 +122,9 @@ pub enum LayoutOperationSuccess {
     ProfileUpdated {
         profile_id: String,
         warnings: Vec<String>,
+    },
+    ProfileRenamed {
+        profile_id: String,
     },
     RestoreCompleted {
         report: RestoreReport,
@@ -367,6 +375,11 @@ where
                 experimental_dpi,
             } => (
                 self.update_profile(&profile_id, experimental_dpi),
+                WorkerControl::Continue,
+                true,
+            ),
+            LayoutCommand::RenameProfile { profile_id, name } => (
+                self.rename_profile(&profile_id, &name),
                 WorkerControl::Continue,
                 true,
             ),
@@ -821,6 +834,30 @@ where
         Ok(LayoutOperationSuccess::ProfileUpdated {
             profile_id: profile_id.to_string(),
             warnings,
+        })
+    }
+
+    /// Changes only the name, so what was captured and any automatic restore stay as they are.
+    fn rename_profile(&mut self, profile_id: &str, name: &str) -> LayoutOperationResult {
+        self.require_persistence()?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LayoutOperationFailure::new("profile name cannot be empty"));
+        }
+        let mut updated = self.store.clone();
+        let Some(profile) = updated
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == profile_id)
+        else {
+            return Err(LayoutOperationFailure::new(format!(
+                "profile {profile_id} was not found"
+            )));
+        };
+        profile.name = name.to_string();
+        self.persist(updated)?;
+        Ok(LayoutOperationSuccess::ProfileRenamed {
+            profile_id: profile_id.to_string(),
         })
     }
 
@@ -1387,6 +1424,9 @@ fn operation_for_command(command: &LayoutCommand, automatic: bool) -> LayoutOper
     match command {
         LayoutCommand::CreateProfile { .. } => LayoutOperation::CreateProfile,
         LayoutCommand::UpdateProfile { profile_id, .. } => LayoutOperation::UpdateProfile {
+            profile_id: profile_id.clone(),
+        },
+        LayoutCommand::RenameProfile { profile_id, .. } => LayoutOperation::RenameProfile {
             profile_id: profile_id.clone(),
         },
         LayoutCommand::RestoreProfile { profile_id, .. } => LayoutOperation::RestoreProfile {

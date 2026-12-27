@@ -83,7 +83,8 @@ fn main() {
     boot::wait_for_font_subsystem();
 
     // Start the GPUI application on the main thread
-    gpui::Application::new().run(move |cx| {
+    let application = gpui::Application::new().with_assets(ui::icons::Icons);
+    application.run(move |cx| {
         ui::theme::apply_theme(cx);
 
         // Open the settings window on startup

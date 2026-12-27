@@ -1,9 +1,10 @@
 use polterdesk::layout::windows::{
     assign_duplicate_ordinals, capture_window_snapshots, is_shell_or_system_window,
-    is_window_eligible, placement_preserves_focus_and_z, placement_safety_is_acceptable,
-    placement_show_command, restore_window_snapshots, revalidated_window_identity_matches,
-    workspace_to_screen, EligibilityFacts, LiveMonitor, LiveWindow, MatchOutcome, PlacementOutcome,
-    PlacementSafetySnapshot, ShellWindowFacts, WindowError, WindowRestoreIo, WindowRestorePolicy,
+    is_window_eligible, match_windows, placement_preserves_focus_and_z,
+    placement_safety_is_acceptable, placement_show_command, restore_window_snapshots,
+    revalidated_window_identity_matches, workspace_to_screen, EligibilityFacts, LiveMonitor,
+    LiveWindow, MatchOutcome, PlacementOutcome, PlacementSafetySnapshot, ShellWindowFacts,
+    WindowError, WindowRestoreIo, WindowRestorePolicy,
 };
 use polterdesk::layout::{
     ExactPlacement, MonitorFingerprint, Rect, WindowGeometry, WindowIdentity, WindowSnapshot,
@@ -186,7 +187,7 @@ fn window_matching_uses_instance_then_exact_title_then_unique_residual() {
     let current_title = identity(777, 8, 9, "unique title");
     let residual = identity(200, 20, 20, "beta");
     let saved_residual = identity(300, 30, 30, "renamed");
-    let outcomes = polterdesk::layout::windows::match_windows(
+    let outcomes = match_windows(
         &[saved_instance, saved_title, saved_residual],
         &[same_instance, current_title, residual],
     );
@@ -195,63 +196,133 @@ fn window_matching_uses_instance_then_exact_title_then_unique_residual() {
     assert_eq!(outcomes[2], MatchOutcome::Matched { current_index: 2 });
 }
 
-#[test]
-fn window_matching_treats_indistinguishable_duplicate_titles_as_ambiguous() {
-    let mut saved = identity(999, 99, 99, "renamed");
-    saved.ordinal = 1;
-    let first = identity(100, 10, 10, "same");
-    let mut second = identity(200, 20, 20, "same");
-    second.ordinal = 1;
+fn app_window(executable: &str, class: &str, title: &str, hwnd: u64) -> WindowIdentity {
+    WindowIdentity {
+        executable_path: executable.into(),
+        class_name: class.into(),
+        ..identity(hwnd, hwnd as u32, hwnd, title)
+    }
+}
 
+fn matched(current_index: usize) -> MatchOutcome {
+    MatchOutcome::Matched { current_index }
+}
+
+#[test]
+fn window_matching_finds_an_app_again_after_it_updates_and_shows_something_else() {
+    for (saved_path, current_path) in [
+        (
+            r"C:\Users\me\AppData\Local\Discord\app-1.0.9012\Discord.exe",
+            r"C:\Users\me\AppData\Local\Discord\app-1.0.10150\Discord.exe",
+        ),
+        (
+            r"C:\Program Files\WindowsApps\Claude_19.39161.7.0_x64__pzs8sxrjxfjjc\app\claude.exe",
+            r"C:\Program Files\WindowsApps\Claude_20.3155.1.0_x64__pzs8sxrjxfjjc\app\claude.exe",
+        ),
+    ] {
+        let saved = app_window(saved_path, "Chrome_WidgetWin_1", "@someone - Chat", 1);
+        let current = app_window(current_path, "Chrome_WidgetWin_1", "#general - Chat", 2);
+        assert_eq!(match_windows(&[saved], &[current]), vec![matched(0)]);
+    }
+}
+
+#[test]
+fn window_matching_ignores_window_class_parts_that_change_between_launches() {
+    for (saved_class, current_class) in [
+        (
+            "HwndWrapper[DefaultDomain;;77f1e6f4-1ef2-46de-9174-c5425bf8f5a3]",
+            "HwndWrapper[DefaultDomain;;0b8e2a51-93aa-4c1d-8a52-6f0c2f1f7e11]",
+        ),
+        (
+            "WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+            "WindowsForms10.Window.8.app.0.2bf8098_r3_ad1",
+        ),
+        ("Qt693QWindowIcon", "Qt6100QWindowIcon"),
+        ("Afx:00007FF6A1B20000:8:1", "Afx:00007FF7C3D40000:8:2"),
+    ] {
+        let saved = app_window(r"C:\Apps\Editor.exe", saved_class, "old", 1);
+        let current = app_window(r"C:\Apps\Editor.exe", current_class, "new", 2);
+        assert_eq!(
+            match_windows(&[saved], &[current]),
+            vec![matched(0)],
+            "{saved_class}"
+        );
+    }
+}
+
+#[test]
+fn window_matching_never_mixes_up_different_apps_or_kinds_of_window() {
+    let saved = app_window(r"C:\Apps\Tool 1.2\Editor.exe", "EditorWindow", "same", 1);
+    for current in [
+        app_window(r"C:\Apps\Tool 1.2\Viewer.exe", "EditorWindow", "same", 2),
+        app_window(r"C:\Apps\Other 1.2\Editor.exe", "EditorWindow", "same", 2),
+        app_window(r"C:\Apps\Tool 1.2\Editor.exe", "Splash", "same", 2),
+    ] {
+        assert_eq!(
+            match_windows(std::slice::from_ref(&saved), &[current]),
+            vec![MatchOutcome::Missing]
+        );
+    }
+}
+
+#[test]
+fn window_matching_prefers_the_installed_version_that_was_saved() {
+    let saved = app_window(r"C:\Apps\Blender 4.1\blender.exe", "GHOST", "a", 1);
+    let other = app_window(r"C:\Apps\Blender 4.2\blender.exe", "GHOST", "b", 2);
+    let same = app_window(r"C:\Apps\Blender 4.1\blender.exe", "GHOST", "c", 3);
+    assert_eq!(match_windows(&[saved], &[other, same]), vec![matched(1)]);
+}
+
+#[test]
+fn window_matching_needs_the_title_only_for_apps_that_share_one_host_program() {
+    let host = r"C:\Windows\System32\ApplicationFrameHost.exe";
+    let class = "ApplicationFrameWindow";
+    let saved = app_window(host, class, "Calculator", 1);
+    let settings = app_window(host, class, "Settings", 2);
+    let calculator = app_window(host, class, "Calculator", 3);
     assert_eq!(
-        polterdesk::layout::windows::match_windows(&[saved], &[first, second]),
-        vec![MatchOutcome::Ambiguous]
+        match_windows(
+            std::slice::from_ref(&saved),
+            std::slice::from_ref(&settings)
+        ),
+        vec![MatchOutcome::Missing]
+    );
+    assert_eq!(
+        match_windows(&[saved], &[settings, calculator]),
+        vec![matched(1)]
     );
 }
 
 #[test]
-fn window_matching_never_selects_ambiguous_or_missing_candidates() {
+fn window_matching_uses_similar_titles_to_tell_windows_of_one_app_apart() {
+    let saved = [
+        identity(1, 1, 1, "wardogs - Diff - Editor"),
+        identity(2, 2, 2, "website - index.html - Editor"),
+    ];
+    let current = [
+        identity(3, 3, 3, "website - about.html - Editor"),
+        identity(4, 4, 4, "wardogs - main.cpp - Editor"),
+    ];
+    assert_eq!(
+        match_windows(&saved, &current),
+        vec![matched(1), matched(0)]
+    );
+}
+
+#[test]
+fn window_matching_picks_one_of_several_identical_windows() {
     let saved = identity(1, 1, 1, "same");
     let first = identity(2, 2, 2, "same");
     let second = identity(3, 3, 3, "same");
-    let missing = WindowIdentity {
-        executable_path: r"C:\Apps\Missing.exe".into(),
-        ..identity(4, 4, 4, "missing")
-    };
-    let outcomes = polterdesk::layout::windows::match_windows(
-        &[saved, missing],
-        &[first.clone(), second.clone()],
-    );
     assert_eq!(
-        outcomes,
-        vec![MatchOutcome::Ambiguous, MatchOutcome::Missing]
-    );
-    let mut first_ordinal = first;
-    first_ordinal.ordinal = 9;
-    let mut second_ordinal = second;
-    second_ordinal.ordinal = 9;
-    let mut saved_ordinal = identity(9, 9, 9, "changed");
-    saved_ordinal.ordinal = 9;
-    assert_eq!(
-        polterdesk::layout::windows::match_windows(
-            &[saved_ordinal],
-            &[first_ordinal, second_ordinal]
+        match_windows(
+            std::slice::from_ref(&saved),
+            &[first.clone(), second.clone()]
         ),
-        vec![MatchOutcome::Ambiguous]
+        vec![matched(0)]
     );
-}
-
-#[test]
-fn window_matching_rejects_an_ambiguous_process_instance_hint() {
-    let saved = identity(99, 44, 1234, "saved");
-    let first = identity(99, 44, 1234, "first");
-    let mut second = identity(99, 44, 1234, "second");
-    second.ordinal = 1;
-
-    assert_eq!(
-        polterdesk::layout::windows::match_windows(&[saved], &[first, second]),
-        vec![MatchOutcome::Ambiguous]
-    );
+    // The choice must not depend on the order Windows happens to list them in.
+    assert_eq!(match_windows(&[saved], &[second, first]), vec![matched(1)]);
 }
 
 #[test]
@@ -261,7 +332,7 @@ fn window_matching_global_instance_pass_prevents_closed_duplicate_theft() {
     let current = survivor.clone();
 
     assert_eq!(
-        polterdesk::layout::windows::match_windows(
+        match_windows(
             &[closed.clone(), survivor.clone()],
             std::slice::from_ref(&current),
         ),
@@ -271,10 +342,7 @@ fn window_matching_global_instance_pass_prevents_closed_duplicate_theft() {
         ]
     );
     assert_eq!(
-        polterdesk::layout::windows::match_windows(
-            &[survivor, closed],
-            std::slice::from_ref(&current),
-        ),
+        match_windows(&[survivor, closed], std::slice::from_ref(&current),),
         vec![
             MatchOutcome::Matched { current_index: 0 },
             MatchOutcome::Missing
@@ -289,11 +357,11 @@ fn window_matching_global_title_pass_reserves_before_renamed_residual() {
     let current_renamed = identity(30, 3, 300, "zeta");
     let current_exact = identity(40, 4, 400, "beta");
 
-    let first = polterdesk::layout::windows::match_windows(
+    let first = match_windows(
         &[saved_renamed.clone(), saved_exact.clone()],
         &[current_renamed.clone(), current_exact.clone()],
     );
-    let permuted = polterdesk::layout::windows::match_windows(
+    let permuted = match_windows(
         &[saved_exact, saved_renamed],
         &[current_exact, current_renamed],
     );
@@ -315,26 +383,22 @@ fn window_matching_global_title_pass_reserves_before_renamed_residual() {
 }
 
 #[test]
-fn window_matching_all_renamed_duplicates_are_ambiguous_across_orders_and_hwnds() {
-    let saved_alpha = identity(10, 1, 100, "alpha");
-    let saved_beta = identity(20, 2, 200, "beta");
-    let current_gamma = identity(300, 30, 3000, "gamma");
-    let current_delta = identity(400, 40, 4000, "delta");
-
-    for saved in [
-        vec![saved_alpha.clone(), saved_beta.clone()],
-        vec![saved_beta.clone(), saved_alpha.clone()],
-    ] {
-        for current in [
-            vec![current_gamma.clone(), current_delta.clone()],
-            vec![current_delta.clone(), current_gamma.clone()],
-        ] {
-            assert_eq!(
-                polterdesk::layout::windows::match_windows(&saved, &current),
-                vec![MatchOutcome::Ambiguous, MatchOutcome::Ambiguous]
-            );
-        }
-    }
+fn window_matching_fills_every_saved_place_when_all_titles_changed() {
+    let saved = [
+        identity(10, 1, 100, "alpha"),
+        identity(20, 2, 200, "beta"),
+        identity(30, 3, 300, "gone"),
+    ];
+    let gamma = identity(300, 30, 3000, "gamma");
+    let delta = identity(400, 40, 4000, "delta");
+    assert_eq!(
+        match_windows(&saved, &[gamma.clone(), delta.clone()]),
+        vec![matched(0), matched(1), MatchOutcome::Missing]
+    );
+    assert_eq!(
+        match_windows(&saved, &[delta, gamma]),
+        vec![matched(1), matched(0), MatchOutcome::Missing]
+    );
 }
 
 #[test]
@@ -1166,7 +1230,7 @@ fn maximized_window_on_the_wrong_monitor_is_unmaximized_there_before_maximizing(
 }
 
 #[test]
-fn window_restore_skips_missing_ambiguous_and_rejected_moves() {
+fn window_restore_skips_missing_and_rejected_moves() {
     let target = monitor(
         "A",
         Rect {
@@ -1183,39 +1247,29 @@ fn window_restore_skips_missing_ambiguous_and_rejected_moves() {
         },
         96,
     );
-    let first = live_window(identity(1, 1, 1, "same"), 1);
-    let second = live_window(identity(2, 2, 2, "same"), 1);
     let rejected = live_window(identity(3, 3, 3, "reject"), 1);
     let mut io = FakeRestoreIo {
-        windows: vec![first, second, rejected.clone()],
+        windows: vec![rejected.clone()],
         monitors: vec![target.clone()],
-        rejected: vec![2],
+        rejected: vec![0],
         ..Default::default()
     };
     let mut missing_identity = identity(10, 10, 10, "missing");
     missing_identity.executable_path = r"C:\Apps\Missing.exe".into();
     let missing = snapshot(missing_identity, &target, 1);
-    let ambiguous = snapshot(identity(20, 20, 20, "same"), &target, 1);
     let rejected = snapshot(rejected.identity, &target, 2);
     let report = restore_window_snapshots(
         &mut io,
-        &[missing, ambiguous, rejected],
+        &[missing, rejected],
         WindowRestorePolicy::default(),
     );
     assert_eq!(report.restored_windows, 0);
-    assert_eq!(report.skipped_windows.len(), 3);
+    assert_eq!(report.skipped_windows.len(), 2);
     assert!(
         report
             .skipped_windows
             .iter()
             .any(|skip| skip.reason.contains("missing")),
-        "{report:?}"
-    );
-    assert!(
-        report
-            .skipped_windows
-            .iter()
-            .any(|skip| skip.reason.contains("ambiguous")),
         "{report:?}"
     );
     assert!(

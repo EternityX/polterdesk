@@ -36,6 +36,92 @@ fn profile(
     }
 }
 
+fn two_layouts() -> LayoutsViewModel {
+    let mut model = LayoutsViewModel::default();
+    model.apply_event(LayoutEvent::ProfilesChanged {
+        profiles: ["work", "play"]
+            .map(|id| {
+                profile(
+                    id,
+                    ProfileScope::WindowsOnly,
+                    ProfileRestoreAvailability::Ready,
+                )
+            })
+            .into(),
+        armed_profile_id: None,
+    });
+    model
+}
+
+#[test]
+fn layouts_rename_edits_one_layout_until_it_is_saved() {
+    let mut model = two_layouts();
+    model.ask_to_confirm("work", LayoutAction::Delete);
+    model.begin_rename("work");
+    assert_eq!(model.renaming(), Some("work"));
+    assert_eq!(model.confirming("work"), None);
+
+    let command = LayoutCommand::RenameProfile {
+        profile_id: "work".into(),
+        name: "Office".into(),
+    };
+    assert_eq!(model.save_rename("  Office "), Ok(Some(command.clone())));
+    model.mark_command_sent(&command);
+    assert!(model.is_busy());
+
+    let operation = LayoutOperation::RenameProfile {
+        profile_id: "work".into(),
+    };
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation: operation.clone(),
+        result: Err(LayoutOperationFailure {
+            message: "disk full".into(),
+        }),
+    });
+    assert_eq!(model.renaming(), Some("work"), "a failure keeps the edit");
+    assert_eq!(model.status_tone(), StatusTone::Error);
+
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation,
+        result: Ok(LayoutOperationSuccess::ProfileRenamed {
+            profile_id: "work".into(),
+        }),
+    });
+    assert_eq!(model.renaming(), None);
+    assert_eq!(model.status_message(), None);
+}
+
+#[test]
+fn layouts_rename_does_nothing_when_unchanged_and_ends_when_the_layout_is_gone() {
+    let mut model = two_layouts();
+    model.begin_rename("work");
+    assert_eq!(model.save_rename("Profile work"), Ok(None));
+    // Changing only the capitalization is a real change, not a clash with itself.
+    assert!(matches!(model.save_rename("PROFILE work"), Ok(Some(_))));
+
+    model.apply_event(LayoutEvent::ProfilesChanged {
+        profiles: Vec::new(),
+        armed_profile_id: None,
+    });
+    assert_eq!(model.renaming(), None);
+}
+
+#[test]
+fn layouts_names_must_be_present_and_different_from_other_layouts() {
+    let mut model = two_layouts();
+    model.begin_rename("work");
+    assert!(model.save_rename("  ").is_err());
+    let clash = model.save_rename("profile PLAY").unwrap_err();
+    assert!(clash.message.contains("already have"));
+
+    model.begin_create();
+    assert_eq!(model.renaming(), None);
+    model.set_create_name("Profile play ");
+    assert!(model.save_create(false).is_err());
+    model.set_create_name("Travel");
+    assert!(model.save_create(false).is_ok());
+}
+
 #[test]
 fn layouts_view_model_builds_trimmed_create_command_and_cancel_resets_form() {
     let mut model = LayoutsViewModel::default();
@@ -247,6 +333,53 @@ fn layouts_restore_status_counts_windows_and_lists_each_problem_in_details() {
     assert!(details[1].contains("Editor") && details[1].contains("administrator"));
     assert!(details[2].contains("Chat") && details[2].contains("moved late"));
     assert_eq!(details[3], "one elevated window could not be inspected");
+}
+
+#[test]
+fn layouts_restore_details_name_the_app_instead_of_an_outdated_title() {
+    let closed = |executable: &str, title: &str| SkippedWindow {
+        identity: WindowIdentity {
+            executable_path: executable.into(),
+            title: title.into(),
+            ..Default::default()
+        },
+        reason: MISSING_WINDOW_REASON.into(),
+    };
+    let terminal = r"C:\Terminal\WindowsTerminal.exe";
+    let mut model = LayoutsViewModel::default();
+    finish_restore(
+        &mut model,
+        RestoreReport {
+            skipped_windows: vec![
+                closed(r"C:\Discord\Discord.exe", "@someone - Discord"),
+                closed(terminal, "Prediction logic"),
+                closed(
+                    r"E:\vs\devenv.exe",
+                    "game - Diff - Microsoft Visual Studio (Administrator)",
+                ),
+                closed(terminal, r"C:\PowerShell\7\pwsh.exe"),
+                closed(
+                    r"C:\Ide\Antigravity IDE.exe",
+                    "site - Antigravity IDE - a.rs",
+                ),
+                closed(r"C:\Steam\steamwebhelper.exe", "Steam"),
+                closed(r"C:\Tern\tern.exe", "Default"),
+            ],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        model.status_details(),
+        [
+            "Discord: not open",
+            "Windows Terminal (2 windows): not open",
+            "Microsoft Visual Studio: not open",
+            "Antigravity IDE: not open",
+            "Steam: not open",
+            "Tern: not open",
+        ]
+    );
 }
 
 #[test]

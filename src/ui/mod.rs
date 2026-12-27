@@ -1,4 +1,5 @@
 pub mod hotkey_input;
+pub mod icons;
 pub mod layouts_tab;
 pub mod settings_window;
 pub mod theme;
