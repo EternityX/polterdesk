@@ -13,4 +13,5 @@ mod settings_test;
 mod startup_registration_test;
 mod startup_state_test;
 mod state_machine_test;
+mod taskbar_state_test;
 mod window_layout_test;

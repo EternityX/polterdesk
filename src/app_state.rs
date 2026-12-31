@@ -1,5 +1,6 @@
 use std::sync::{mpsc, Arc, Mutex};
 
+use crate::desktop::taskbar::{Taskbar, WindowsTaskbar, ABS_ALWAYSONTOP, ABS_AUTOHIDE};
 use crate::layout::service::{LayoutCommandSender, LayoutEvent};
 use crate::settings::Settings;
 
@@ -169,63 +170,53 @@ pub fn detect_initial_state(settings: &mut Settings) -> (InitialState, Option<is
 pub fn perform_taskbar_toggle(state: &SharedState) {
     let mut guard = state.lock().unwrap();
 
-    if guard.taskbar_hidden {
-        restore_taskbar(&mut guard);
+    let changed = if guard.taskbar_hidden {
+        show_taskbar(&mut guard, &mut WindowsTaskbar)
     } else {
-        enable_taskbar_autohide(&mut guard);
+        hide_taskbar(&mut guard, &mut WindowsTaskbar)
+    };
+    if changed {
+        let _ = guard.settings.save();
     }
 }
 
-/// Enables taskbar auto-hide. Saves original state for exit restoration.
-/// If already app-controlled, no-ops.
-fn enable_taskbar_autohide(guard: &mut AppState) {
+/// Hides the taskbar by turning on auto-hide, unless the user already has it on: that setting is
+/// theirs, and taking it over would mean turning it off again later.
+///
+/// Returns whether the settings changed and have to be saved.
+pub fn hide_taskbar(guard: &mut AppState, taskbar: &mut impl Taskbar) -> bool {
     if guard.taskbar_hidden {
-        return; // Already under our control
+        return false;
     }
-
-    match crate::desktop::taskbar::set_taskbar_autohide(true, None) {
-        Ok(Some(original)) => {
-            guard.taskbar_hidden = true;
-            guard.taskbar_original_state = Some(original);
-            guard.settings.taskbar_original_state = Some(original);
-            let _ = guard.settings.save();
-        }
-        Ok(None) => {}
-        Err(e) => eprintln!("Failed to set taskbar autohide: {e}"),
+    let original = taskbar.state();
+    if original & ABS_AUTOHIDE != 0 {
+        return false;
     }
+    taskbar.set_state(ABS_AUTOHIDE | ABS_ALWAYSONTOP);
+    guard.taskbar_hidden = true;
+    guard.taskbar_original_state = Some(original);
+    guard.settings.taskbar_original_state = Some(original);
+    true
 }
 
-/// Disables taskbar auto-hide during a toggle cycle.
-/// Always forces auto-hide OFF regardless of what the original state was.
-/// The saved original is kept for app-exit restoration.
-fn restore_taskbar(guard: &mut AppState) {
-    if !guard.taskbar_hidden {
-        return;
-    }
-    // Force auto-hide off (pass Some(0) so the restore path sets ABS_ALWAYSONTOP only)
-    match crate::desktop::taskbar::set_taskbar_autohide(false, Some(0)) {
-        Ok(_) => {
-            guard.taskbar_hidden = false;
-            // Keep taskbar_original_state in settings for exit restoration;
-            // clear it from runtime state since we're no longer controlling it.
-            guard.taskbar_original_state = None;
-            // Don't clear settings.taskbar_original_state here - it's needed
-            // so that on exit we can restore the user's true original state.
-        }
-        Err(e) => eprintln!("Failed to restore taskbar: {e}"),
-    }
-}
-
-/// Restores taskbar to the user's true original state. Used on app exit and crash recovery.
-pub fn restore_taskbar_for_exit(guard: &mut AppState) {
-    let original = guard
-        .taskbar_original_state
-        .or(guard.settings.taskbar_original_state);
-    if guard.taskbar_hidden || original.is_some() {
-        let _ = crate::desktop::taskbar::set_taskbar_autohide(false, original);
+/// Puts the taskbar back the way it was before `hide_taskbar`. A taskbar that is not under our
+/// control is left alone, and any leftover record of it is dropped.
+///
+/// Returns whether the settings changed and have to be saved.
+pub fn show_taskbar(guard: &mut AppState, taskbar: &mut impl Taskbar) -> bool {
+    let recorded = guard.settings.taskbar_original_state.take();
+    let original = guard.taskbar_original_state.take().or(recorded);
+    if guard.taskbar_hidden {
+        // Windows 7+ is always on top, so never restore a bare 0.
+        taskbar.set_state(original.unwrap_or(0) | ABS_ALWAYSONTOP);
         guard.taskbar_hidden = false;
-        guard.taskbar_original_state = None;
-        guard.settings.taskbar_original_state = None;
+    }
+    recorded.is_some()
+}
+
+/// Gives the taskbar back to the user on app exit.
+pub fn restore_taskbar_for_exit(guard: &mut AppState) {
+    if show_taskbar(guard, &mut WindowsTaskbar) {
         let _ = guard.settings.save();
     }
 }
@@ -285,8 +276,8 @@ pub fn perform_toggle(state: &SharedState) {
             guard.toggle_state = ToggleState::Hidden;
 
             // In combined mode, also enable taskbar auto-hide
-            if combined_mode {
-                enable_taskbar_autohide(&mut guard);
+            if combined_mode && hide_taskbar(&mut guard, &mut WindowsTaskbar) {
+                let _ = guard.settings.save();
             }
         }
         ToggleState::Hidden => {
@@ -298,8 +289,8 @@ pub fn perform_toggle(state: &SharedState) {
             guard.toggle_state = ToggleState::Visible;
 
             // In combined mode, restore taskbar
-            if combined_mode {
-                restore_taskbar(&mut guard);
+            if combined_mode && show_taskbar(&mut guard, &mut WindowsTaskbar) {
+                let _ = guard.settings.save();
             }
         }
     }

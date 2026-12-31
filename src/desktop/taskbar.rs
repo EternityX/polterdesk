@@ -4,8 +4,8 @@ use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 const ABM_GETSTATE: u32 = 4;
 const ABM_SETSTATE: u32 = 10;
-const ABS_AUTOHIDE: u32 = 0x01;
-const ABS_ALWAYSONTOP: u32 = 0x02;
+pub const ABS_AUTOHIDE: u32 = 0x01;
+pub const ABS_ALWAYSONTOP: u32 = 0x02;
 
 /// Returns the current taskbar auto-hide bitmask via ABM_GETSTATE.
 pub fn get_taskbar_state() -> u32 {
@@ -23,44 +23,27 @@ pub fn is_autohide_active() -> bool {
     (get_taskbar_state() & ABS_AUTOHIDE) != 0
 }
 
-/// Toggles the taskbar auto-hide state.
-///
-/// When `enable` is true: captures the current state via ABM_GETSTATE, then enables
-/// auto-hide via ABM_SETSTATE. Returns `Some(original_state)`.
-///
-/// When `enable` is false: restores from `original_state`. If the original state was 0
-/// (no flags), sets ABS_ALWAYSONTOP for correct behavior on Windows 7+. Returns `None`.
-pub fn set_taskbar_autohide(
-    enable: bool,
-    original_state: Option<u32>,
-) -> windows::core::Result<Option<u32>> {
-    let mut abd = make_appbardata();
+/// Access to the system-wide taskbar state, replaceable in tests.
+pub trait Taskbar {
+    /// The current `ABS_*` flags.
+    fn state(&mut self) -> u32;
+    fn set_state(&mut self, flags: u32);
+}
 
-    if enable {
-        // Capture original state before modifying
-        // SAFETY: ABM_GETSTATE is a read-only query; APPBARDATA is fully initialized.
-        let original = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
+/// The real Windows taskbar.
+pub struct WindowsTaskbar;
 
-        // Enable auto-hide
-        abd.lParam = LPARAM((ABS_AUTOHIDE | ABS_ALWAYSONTOP) as isize);
+impl Taskbar for WindowsTaskbar {
+    fn state(&mut self) -> u32 {
+        get_taskbar_state()
+    }
+
+    fn set_state(&mut self, flags: u32) {
+        let mut abd = make_appbardata();
+        abd.lParam = LPARAM(flags as isize);
         // SAFETY: ABM_SETSTATE modifies the taskbar auto-hide setting system-wide.
         // The APPBARDATA struct has a valid taskbar hWnd and lParam set to the desired flags.
         unsafe { SHAppBarMessage(ABM_SETSTATE, &mut abd) };
-
-        Ok(Some(original))
-    } else {
-        // Restore original state
-        let restore_flags = match original_state {
-            Some(0) => ABS_ALWAYSONTOP, // Win7+ always-on-top; don't restore to bare 0
-            Some(flags) => flags | ABS_ALWAYSONTOP,
-            None => ABS_ALWAYSONTOP,
-        };
-        abd.lParam = LPARAM(restore_flags as isize);
-        // SAFETY: ABM_SETSTATE restores the taskbar to its original state.
-        // The APPBARDATA struct has a valid taskbar hWnd and lParam set to the restore flags.
-        unsafe { SHAppBarMessage(ABM_SETSTATE, &mut abd) };
-
-        Ok(None)
     }
 }
 

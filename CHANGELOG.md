@@ -8,6 +8,8 @@ Notable changes to Polterdesk, newest first. Versions follow [Semantic Versionin
 
 - Layouts that restore when monitors reconnect now also put your windows back when the monitors had
   to be rearranged first ([#8](https://github.com/EternityX/polterdesk/issues/8)).
+- Polterdesk no longer turns off taskbar auto-hide if you already had it on in Windows
+  ([#12](https://github.com/EternityX/polterdesk/issues/12)).
 
 ## [1.3.0] - 2026-12-26
 
