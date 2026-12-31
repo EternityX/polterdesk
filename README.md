@@ -93,6 +93,8 @@ The binary is at `target\release\polterdesk.exe`.
 
 ```powershell
 cargo test --test unit                         # pure automated tests used by CI
+cargo test --lib                               # window handling tests used by CI
+cargo test --test integration -- --ignored     # briefly hides and shows your real desktop icons
 cargo test --test manual_layout_integration -- --list  # list ignored manual scenarios
 ```
 
