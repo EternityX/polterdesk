@@ -391,7 +391,7 @@ fn check_native_toggle(state: &SharedState) -> bool {
             guard.taskbar_hidden = false;
             guard.taskbar_original_state = None;
             guard.settings.taskbar_original_state = None;
-            let _ = guard.settings.save();
+            guard.save_settings();
             changed = true;
         }
     }
@@ -456,12 +456,15 @@ fn handle_command(wparam: WPARAM, state: &SharedState, hwnd: HWND) {
             update_tray_tooltip(hwnd, state);
         }
         tray::IDM_STARTUP => {
-            let mut guard = state.lock().unwrap();
-            let new_val = !guard.settings.start_with_windows;
-            guard.settings.start_with_windows = new_val;
-            let _ = guard.settings.save();
-            drop(guard);
-            crate::startup::set_startup(new_val);
+            let settings = crate::app_state::change_settings(state, |settings| {
+                settings.start_with_windows = !settings.start_with_windows;
+            });
+            crate::startup::set_startup(settings.start_with_windows);
+            let _ = state
+                .lock()
+                .unwrap()
+                .gpui_tx
+                .send(AppEvent::SettingsChanged);
         }
         tray::IDM_CLOSE => {
             perform_exit(state, hwnd);

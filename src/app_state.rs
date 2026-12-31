@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::desktop::taskbar::{Taskbar, WindowsTaskbar, ABS_ALWAYSONTOP, ABS_AUTOHIDE};
@@ -20,6 +21,8 @@ pub enum AppEvent {
     #[allow(dead_code)]
     TaskbarToggleTriggered,
     SettingsWindowRequested,
+    /// Settings changed outside the settings window, which has to show the new values.
+    SettingsChanged,
     ExitRequested,
     HotkeyConflict(crate::settings::HotkeyBinding),
     /// Taskbar hotkey registration failed - conflict detected.
@@ -59,7 +62,10 @@ pub struct AppState {
     pub taskbar_hidden: bool,
     /// Original taskbar state from ABM_GETSTATE before we changed it.
     pub taskbar_original_state: Option<u32>,
+    /// The only copy of the settings that may be changed; see `change_settings`.
     pub settings: Settings,
+    /// Where changes are saved, or None to keep them in memory only.
+    pub settings_path: Option<PathBuf>,
     pub snapshot: Option<DesktopSnapshot>,
     pub listview_hwnd: Option<isize>,
     pub gpui_tx: mpsc::Sender<AppEvent>,
@@ -79,6 +85,7 @@ impl AppState {
             taskbar_hidden: false,
             taskbar_original_state: None,
             settings,
+            settings_path: None,
             snapshot: None,
             listview_hwnd: None,
             gpui_tx: tx,
@@ -86,6 +93,23 @@ impl AppState {
             winapi_hwnd: None,
         }))
     }
+
+    pub fn save_settings(&self) {
+        if let Some(path) = &self.settings_path {
+            if let Err(error) = self.settings.save_to(path) {
+                eprintln!("Failed to save settings: {error}");
+            }
+        }
+    }
+}
+
+/// Changes and saves settings, and returns the result. Callers change only the fields they mean to,
+/// so that the tray, the settings window and the taskbar never overwrite each other's changes.
+pub fn change_settings(state: &SharedState, change: impl FnOnce(&mut Settings)) -> Settings {
+    let mut guard = state.lock().unwrap();
+    change(&mut guard.settings);
+    guard.save_settings();
+    guard.settings.clone()
 }
 
 /// The app's world-model resolved from the real OS state at startup.
@@ -139,8 +163,8 @@ pub fn resolve_initial_state(
 
 /// Queries the live OS state and resolves the initial app state.
 ///
-/// Side effects are limited to clearing a stale persisted taskbar original (and
-/// saving settings) — it never changes desktop icon or taskbar visibility. Returns
+/// Side effects are limited to clearing a stale persisted taskbar original in `settings`,
+/// which the caller has to save — it never changes desktop icon or taskbar visibility. Returns
 /// the resolved state and the desktop listview handle (raw isize) if found, so the
 /// caller can seed AppState without a second lookup.
 pub fn detect_initial_state(settings: &mut Settings) -> (InitialState, Option<isize>) {
@@ -160,7 +184,6 @@ pub fn detect_initial_state(settings: &mut Settings) -> (InitialState, Option<is
 
     if resolved.clear_persisted_original {
         settings.taskbar_original_state = None;
-        let _ = settings.save();
     }
 
     (resolved, listview.map(|h| h.0 as isize))
@@ -176,7 +199,7 @@ pub fn perform_taskbar_toggle(state: &SharedState) {
         hide_taskbar(&mut guard, &mut WindowsTaskbar)
     };
     if changed {
-        let _ = guard.settings.save();
+        guard.save_settings();
     }
 }
 
@@ -217,7 +240,7 @@ pub fn show_taskbar(guard: &mut AppState, taskbar: &mut impl Taskbar) -> bool {
 /// Gives the taskbar back to the user on app exit.
 pub fn restore_taskbar_for_exit(guard: &mut AppState) {
     if show_taskbar(guard, &mut WindowsTaskbar) {
-        let _ = guard.settings.save();
+        guard.save_settings();
     }
 }
 
@@ -277,7 +300,7 @@ pub fn perform_toggle(state: &SharedState) {
 
             // In combined mode, also enable taskbar auto-hide
             if combined_mode && hide_taskbar(&mut guard, &mut WindowsTaskbar) {
-                let _ = guard.settings.save();
+                guard.save_settings();
             }
         }
         ToggleState::Hidden => {
@@ -290,7 +313,7 @@ pub fn perform_toggle(state: &SharedState) {
 
             // In combined mode, restore taskbar
             if combined_mode && show_taskbar(&mut guard, &mut WindowsTaskbar) {
-                let _ = guard.settings.save();
+                guard.save_settings();
             }
         }
     }

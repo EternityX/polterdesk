@@ -9,7 +9,7 @@ mod ui;
 mod winapi_thread;
 
 use app_state::{AppEvent, AppState};
-use polterdesk::layout;
+use polterdesk::{files, layout};
 use settings::Settings;
 use std::sync::mpsc;
 use windows::core::w;
@@ -27,7 +27,7 @@ fn main() {
     // When launched at boot via the Run registry key, Explorer may not be fully initialized yet.
     wait_for_shell();
 
-    let mut settings = Settings::load();
+    let (mut settings, settings_path) = load_settings();
 
     // Read the actual desktop-icon and taskbar state now, so the app's
     // world-model matches the OS instead of assuming icons-visible / taskbar-normal.
@@ -63,6 +63,10 @@ fn main() {
     let state = AppState::new(settings.clone(), gpui_tx);
     {
         let mut guard = state.lock().unwrap();
+        guard.settings_path = settings_path;
+        if initial.clear_persisted_original {
+            guard.save_settings();
+        }
         guard.toggle_state = initial.toggle_state;
         guard.taskbar_hidden = initial.taskbar_hidden;
         guard.taskbar_original_state = initial.taskbar_original_state;
@@ -164,6 +168,14 @@ fn main() {
                             });
                             return Ok::<_, anyhow::Error>(());
                         }
+                        AppEvent::SettingsChanged => {
+                            if let Some(settings_window) = settings_window.as_ref() {
+                                let view = settings_window.view.clone();
+                                let _ = cx.update(|cx| {
+                                    view.update(cx, |view, cx| view.reload_settings(cx));
+                                });
+                            }
+                        }
                         AppEvent::HotkeyConflict(_binding) => {
                             if let Some(settings_window) = settings_window.as_ref() {
                                 let _ = cx.update(|cx| {
@@ -197,6 +209,21 @@ fn main() {
         })
         .detach();
     });
+}
+
+/// Loads the settings together with the path to save them to. If the file exists but cannot be
+/// opened, this session runs on defaults and saves nothing, so that the file survives.
+fn load_settings() -> (Settings, Option<std::path::PathBuf>) {
+    let Some(path) = Settings::default_path() else {
+        return (Settings::default(), None);
+    };
+    match Settings::load_from(&path) {
+        Ok(settings) => (settings, Some(path)),
+        Err(error) => {
+            eprintln!("Settings are unavailable: {error}");
+            (Settings::default(), None)
+        }
+    }
 }
 
 /// Blocks until the Explorer shell is ready (Shell_TrayWnd exists), up to 30 seconds.

@@ -1415,8 +1415,7 @@ fn render_options(
                     "Restore maximized windows",
                     |this, _, _, cx| {
                         let enabled = !this.settings.restore_maximized_windows;
-                        this.settings.restore_maximized_windows = enabled;
-                        this.apply_settings();
+                        this.change_settings(|settings| settings.restore_maximized_windows = enabled);
                         this.send_layout_command(LayoutCommand::SetRestoreMaximizedWindows {
                             enabled,
                         });
@@ -1437,8 +1436,7 @@ fn render_options(
                     "Restore display scaling (experimental)",
                     |this, _, _, cx| {
                         let enabled = !this.settings.experimental_dpi_restore;
-                        this.settings.experimental_dpi_restore = enabled;
-                        this.apply_settings();
+                        this.change_settings(|settings| settings.experimental_dpi_restore = enabled);
                         this.send_layout_command(LayoutCommand::SetExperimentalDpi { enabled });
                         cx.notify();
                     },

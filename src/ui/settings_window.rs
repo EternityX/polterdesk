@@ -32,7 +32,8 @@ const TAB_ORDER: [SettingsTab; 5] = [
 ];
 
 pub struct SettingsView {
-    pub settings: Settings,
+    /// What is on screen. A copy: changes go through `change_settings`.
+    pub(crate) settings: Settings,
     pub hotkey_conflict: bool,
     pub taskbar_hotkey_conflict: bool,
     pub capturing_hotkey: bool,
@@ -142,16 +143,15 @@ impl SettingsView {
         }
     }
 
-    /// Persists settings to disk, syncs shared state, updates startup, and
-    /// re-registers hotkeys on the WinAPI thread.
-    pub(crate) fn apply_settings(&mut self) {
-        let _ = self.settings.save();
-        crate::startup::set_startup(self.settings.start_with_windows);
-
-        let mut guard = self.state.lock().unwrap();
-        guard.settings = self.settings.clone();
-        let winapi_hwnd = guard.winapi_hwnd;
-        drop(guard);
+    /// Changes settings in the shared state, saves them, updates startup, and re-registers hotkeys
+    /// on the WinAPI thread.
+    pub(crate) fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        let started_with_windows = self.settings.start_with_windows;
+        self.settings = crate::app_state::change_settings(&self.state, change);
+        if self.settings.start_with_windows != started_with_windows {
+            crate::startup::set_startup(self.settings.start_with_windows);
+        }
+        let winapi_hwnd = self.state.lock().unwrap().winapi_hwnd;
 
         // Re-register hotkeys on the WinAPI thread
         if let Some(raw_hwnd) = winapi_hwnd {
@@ -166,6 +166,12 @@ impl SettingsView {
                 );
             }
         }
+    }
+
+    /// Shows settings that were changed elsewhere, such as from the tray.
+    pub fn reload_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = self.state.lock().unwrap().settings.clone();
+        cx.notify();
     }
 
     pub fn handle_layout_event(&mut self, event: LayoutEvent, cx: &mut Context<Self>) {
@@ -308,18 +314,18 @@ impl SettingsView {
                                     return;
                                 }
                                 if event.keystroke.key.as_str() == "escape" {
-                                    this.settings.hotkey = None;
                                     this.capturing_hotkey = false;
-                                    this.apply_settings();
+                                    this.change_settings(|settings| settings.hotkey = None);
                                     cx.notify();
                                     return;
                                 }
                                 if let Some(binding) =
                                     SettingsView::parse_keystroke(&event.keystroke)
                                 {
-                                    this.settings.hotkey = Some(binding);
                                     this.capturing_hotkey = false;
-                                    this.apply_settings();
+                                    this.change_settings(|settings| {
+                                        settings.hotkey = Some(binding);
+                                    });
                                     cx.notify();
                                 }
                             })),
@@ -338,8 +344,9 @@ impl SettingsView {
             hide_taskbar,
             "Double-click hides taskbar",
             |this, _, _, _| {
-                this.settings.hide_taskbar_with_icons = !this.settings.hide_taskbar_with_icons;
-                this.apply_settings();
+                this.change_settings(|settings| {
+                    settings.hide_taskbar_with_icons = !settings.hide_taskbar_with_icons;
+                });
             },
             cx,
         ));
@@ -406,9 +413,8 @@ impl SettingsView {
                                 return;
                             }
                             if event.keystroke.key.as_str() == "escape" {
-                                this.settings.taskbar_hotkey = None;
                                 this.capturing_taskbar_hotkey = false;
-                                this.apply_settings();
+                                this.change_settings(|settings| settings.taskbar_hotkey = None);
                                 cx.notify();
                                 return;
                             }
@@ -420,8 +426,9 @@ impl SettingsView {
                                     cx.notify();
                                     return;
                                 }
-                                this.settings.taskbar_hotkey = Some(binding);
-                                this.apply_settings();
+                                this.change_settings(|settings| {
+                                    settings.taskbar_hotkey = Some(binding);
+                                });
                                 cx.notify();
                             }
                         })),
@@ -452,8 +459,9 @@ impl SettingsView {
                 self.settings.start_with_windows,
                 "Start with Windows",
                 |this, _, _, _| {
-                    this.settings.start_with_windows = !this.settings.start_with_windows;
-                    this.apply_settings();
+                    this.change_settings(|settings| {
+                        settings.start_with_windows = !settings.start_with_windows;
+                    });
                 },
                 cx,
             ))
@@ -462,8 +470,9 @@ impl SettingsView {
                 self.settings.start_minimized,
                 "Start minimized to tray",
                 |this, _, _, _| {
-                    this.settings.start_minimized = !this.settings.start_minimized;
-                    this.apply_settings();
+                    this.change_settings(|settings| {
+                        settings.start_minimized = !settings.start_minimized;
+                    });
                 },
                 cx,
             ))
@@ -483,11 +492,13 @@ impl SettingsView {
                         RadioGroup::vertical("minimize-behavior")
                             .selected_index(Some(minimize_ix))
                             .on_click(cx.listener(|this, ix: &usize, _window, _cx| {
-                                this.settings.minimize_behavior = match ix {
+                                let behavior = match ix {
                                     0 => MinimizeBehavior::Taskbar,
                                     _ => MinimizeBehavior::Tray,
                                 };
-                                this.apply_settings();
+                                this.change_settings(|settings| {
+                                    settings.minimize_behavior = behavior
+                                });
                             }))
                             .child("Minimize to taskbar")
                             .child("Minimize to tray"),
@@ -509,11 +520,11 @@ impl SettingsView {
                         RadioGroup::vertical("close-behavior")
                             .selected_index(Some(close_ix))
                             .on_click(cx.listener(|this, ix: &usize, _window, _cx| {
-                                this.settings.close_behavior = match ix {
+                                let behavior = match ix {
                                     0 => CloseBehavior::Exit,
                                     _ => CloseBehavior::Tray,
                                 };
-                                this.apply_settings();
+                                this.change_settings(|settings| settings.close_behavior = behavior);
                             }))
                             .child("Exit Polterdesk")
                             .child("Minimize to tray"),
