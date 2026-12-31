@@ -2,6 +2,13 @@
 
 Notable changes to Polterdesk, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+
+- Layouts that restore when monitors reconnect now also put your windows back when the monitors had
+  to be rearranged first ([#8](https://github.com/EternityX/polterdesk/issues/8)).
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

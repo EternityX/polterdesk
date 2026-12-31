@@ -350,7 +350,7 @@ fn layout_coordinator_restores_windows_when_windows_already_put_the_displays_bac
     // A cancelled attempt is still owed; a changed profile is not.
     coordinator.evaluate(millis(4), &undocked, &saved);
     coordinator.evaluate(millis(5), &docked, &saved);
-    coordinator.automatic_attempt_cancelled();
+    coordinator.automatic_attempt_cancelled(false);
     assert_eq!(
         coordinator.evaluate(millis(6), &docked, &saved),
         AutoRestoreDecision::RestoreWindows
@@ -361,4 +361,43 @@ fn layout_coordinator_restores_windows_when_windows_already_put_the_displays_bac
         coordinator.evaluate(millis(8), &docked, &saved),
         AutoRestoreDecision::AlreadyMatching
     );
+}
+
+#[test]
+fn layout_coordinator_still_owes_windows_after_a_cancelled_display_restore() {
+    let saved = topology(vec![entry("A", 0, true), entry("B", 1920, false)]);
+    let undocked = ObservedTopology::from_snapshot(topology(vec![entry("A", 0, true)]));
+    let displaced = ObservedTopology::from_snapshot(topology(vec![
+        entry("A", 0, true),
+        entry("B", -1920, false),
+    ]));
+    let docked = ObservedTopology::from_snapshot(saved.clone());
+
+    for (lost_monitor, displays_applied, profile_changed, expected) in [
+        // Our own display change moved the windows, or the reconnect did.
+        (false, true, false, AutoRestoreDecision::RestoreWindows),
+        (true, false, false, AutoRestoreDecision::RestoreWindows),
+        // The displays went back by themselves and no monitor was ever lost.
+        (false, false, false, AutoRestoreDecision::AlreadyMatching),
+        // The attempt belonged to a profile that is no longer armed.
+        (true, true, true, AutoRestoreDecision::AlreadyMatching),
+    ] {
+        let mut coordinator = AutoRestoreCoordinator::new();
+        if lost_monitor {
+            coordinator.evaluate(millis(0), &undocked, &saved);
+        }
+        assert_eq!(
+            coordinator.evaluate(millis(1), &displaced, &saved),
+            AutoRestoreDecision::Restore
+        );
+        if profile_changed {
+            coordinator.profile_changed();
+        }
+        coordinator.automatic_attempt_cancelled(displays_applied);
+        assert_eq!(
+            coordinator.evaluate(millis(2), &docked, &saved),
+            expected,
+            "lost {lost_monitor}, applied {displays_applied}, changed {profile_changed}"
+        );
+    }
 }

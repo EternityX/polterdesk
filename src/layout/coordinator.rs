@@ -51,8 +51,8 @@ pub enum TopologyObservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoRestoreDecision {
     Restore,
-    /// The saved monitors have just been reconnected and Windows already arranged them as saved,
-    /// but the windows it pushed onto the remaining monitors still have to go back.
+    /// The displays are arranged as saved, either by Windows after a reconnect or by an attempt that
+    /// was cancelled halfway, but the windows that this moved around still have to go back.
     RestoreWindows,
     WaitingForMonitors {
         missing: usize,
@@ -72,10 +72,11 @@ pub struct AutoRestoreCoordinator {
     first_read: Option<ObservedTopology>,
     observed_hash: Option<String>,
     attempted_observed_hash: bool,
-    /// The connected set stopped matching the profile and no restore has followed since.
-    monitors_were_different: bool,
-    /// The most recent decision was `RestoreWindows`.
-    restoring_windows: bool,
+    /// Something moved the windows and no restore has followed since: a saved monitor was gone or an
+    /// extra one present, or a cancelled attempt changed the displays without reaching the windows.
+    windows_displaced: bool,
+    /// The most recent decision started an attempt. Holds the `windows_displaced` it set out to fix.
+    attempt: Option<bool>,
     suppression: Option<SelfEventSuppression>,
 }
 
@@ -108,16 +109,24 @@ impl AutoRestoreCoordinator {
     pub fn profile_changed(&mut self) {
         self.observed_hash = None;
         self.attempted_observed_hash = false;
-        self.monitors_were_different = false;
-        self.restoring_windows = false;
+        self.windows_displaced = false;
+        self.attempt = None;
         self.suppression = None;
     }
 
     /// Allows a cancelled automatic attempt to retry without disturbing suppression installed by
     /// a newer command that ran at the cancellation checkpoint.
-    pub fn automatic_attempt_cancelled(&mut self) {
+    ///
+    /// Applying the displays makes Windows announce a change, which usually cancels the very attempt
+    /// that caused it. The next observation then matches the profile, so the windows still have to
+    /// be remembered here. Returns whether they are, which is never the case once the profile that
+    /// the attempt belonged to has changed.
+    pub fn automatic_attempt_cancelled(&mut self, displays_applied: bool) -> bool {
         self.attempted_observed_hash = false;
-        self.monitors_were_different |= std::mem::take(&mut self.restoring_windows);
+        if let Some(windows_displaced) = self.attempt.take() {
+            self.windows_displaced |= windows_displaced || displays_applied;
+        }
+        self.windows_displaced
     }
 
     pub fn record_read(
@@ -170,7 +179,7 @@ impl AutoRestoreCoordinator {
             self.observed_hash = Some(observed.hash.clone());
             self.attempted_observed_hash = false;
         }
-        self.restoring_windows = false;
+        self.attempt = None;
 
         let saved_monitors: Vec<_> = saved
             .entries
@@ -180,13 +189,13 @@ impl AutoRestoreCoordinator {
         match match_monitors(&saved_monitors, &observed.connected_monitors) {
             Ok(_) => {}
             Err(MonitorMatchError::Missing { saved_indices }) => {
-                self.monitors_were_different = true;
+                self.windows_displaced = true;
                 return AutoRestoreDecision::WaitingForMonitors {
                     missing: saved_indices.len(),
                 };
             }
             Err(MonitorMatchError::Extra { current_indices }) => {
-                self.monitors_were_different = true;
+                self.windows_displaced = true;
                 return AutoRestoreDecision::ExtraMonitors {
                     extra: current_indices.len(),
                 };
@@ -195,7 +204,7 @@ impl AutoRestoreCoordinator {
                 return AutoRestoreDecision::AmbiguousMonitors;
             }
         }
-        let reconnected = std::mem::take(&mut self.monitors_were_different);
+        let windows_displaced = std::mem::take(&mut self.windows_displaced);
 
         if self
             .suppression
@@ -215,8 +224,8 @@ impl AutoRestoreCoordinator {
         }
 
         if canonical_layout_matches(saved, &observed.snapshot) {
-            if reconnected {
-                self.restoring_windows = true;
+            if windows_displaced {
+                self.attempt = Some(true);
                 return AutoRestoreDecision::RestoreWindows;
             }
             return AutoRestoreDecision::AlreadyMatching;
@@ -226,6 +235,7 @@ impl AutoRestoreCoordinator {
         }
 
         self.attempted_observed_hash = true;
+        self.attempt = Some(windows_displaced);
         AutoRestoreDecision::Restore
     }
 }
