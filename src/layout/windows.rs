@@ -1,6 +1,7 @@
 //! DPI-aware capture and fail-closed restoration of already-open desktop windows.
 
 use super::display::{DisplayBackend, WindowsDisplayBackend};
+use super::matching::serials_conflict;
 use super::{
     ExactPlacement, MonitorFingerprint, Rect, RestoreReport, SkippedWindow, WindowGeometry,
     WindowIdentity, WindowSnapshot,
@@ -912,6 +913,7 @@ fn monitor_candidates(saved: &MonitorFingerprint, current: &[LiveMonitor]) -> Ve
         }),
         monitor_indices_at_tier(current, |candidate| {
             saved.edid_serial_number != 0
+                && !serials_conflict(saved, candidate)
                 && candidate
                     .edid_manufacturer
                     .eq_ignore_ascii_case(&saved.edid_manufacturer)
@@ -928,6 +930,7 @@ fn monitor_candidates(saved: &MonitorFingerprint, current: &[LiveMonitor]) -> Ve
     }
     monitor_indices_at_tier(current, |candidate| {
         !saved.edid_manufacturer.is_empty()
+            && !serials_conflict(saved, candidate)
             && saved.edid_product != 0
             && !saved.friendly_name.trim().is_empty()
             && candidate

@@ -1492,3 +1492,29 @@ fn window_that_hung_over_the_edge_returns_exactly_when_the_resolution_is_unchang
         overhanging
     );
 }
+
+#[test]
+fn window_restore_does_not_use_another_unit_of_the_same_monitor_model() {
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut saved_monitor = monitor("AAA", bounds, bounds, 96);
+    let mut current_monitor = monitor("BBB", bounds, bounds, 96);
+    saved_monitor.fingerprint.friendly_name = "DELL U2720Q".into();
+    current_monitor.fingerprint.friendly_name = "DELL U2720Q".into();
+    let current = live_window(identity(1, 1, 1, "doc"), 1);
+    let saved = snapshot(current.identity.clone(), &saved_monitor, 1);
+    let mut io = FakeRestoreIo {
+        windows: vec![current],
+        monitors: vec![current_monitor],
+        ..Default::default()
+    };
+
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
+
+    assert!(report.skipped_windows[0].reason.contains("missing"));
+    assert!(io.placements.is_empty());
+}

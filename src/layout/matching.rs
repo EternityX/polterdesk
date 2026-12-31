@@ -157,6 +157,7 @@ fn fingerprints_match(
         }
         MatchTier::NumericSerial => {
             saved.edid_serial_number != 0
+                && !serials_conflict(saved, current)
                 && manufacturer_matches(saved, current)
                 && saved.edid_serial_number == current.edid_serial_number
         }
@@ -164,12 +165,27 @@ fn fingerprints_match(
             !saved.edid_hash.is_empty() && saved.edid_hash.eq_ignore_ascii_case(&current.edid_hash)
         }
         MatchTier::DiagnosticName => {
-            manufacturer_matches(saved, current)
+            !serials_conflict(saved, current)
+                && manufacturer_matches(saved, current)
                 && saved.edid_product == current.edid_product
                 && !normalize(&saved.friendly_name).is_empty()
                 && normalize(&saved.friendly_name) == normalize(&current.friendly_name)
         }
     }
+}
+
+/// Whether both monitors report a serial number and the numbers differ, which makes them different
+/// monitors however alike they are otherwise. The text is the more reliable one: many vendors put
+/// the same placeholder in the numeric field of every unit.
+pub(super) fn serials_conflict(saved: &MonitorFingerprint, current: &MonitorFingerprint) -> bool {
+    let saved_text = normalize(&saved.edid_serial_text);
+    let current_text = normalize(&current.edid_serial_text);
+    if !saved_text.is_empty() && !current_text.is_empty() {
+        return saved_text != current_text;
+    }
+    saved.edid_serial_number != 0
+        && current.edid_serial_number != 0
+        && saved.edid_serial_number != current.edid_serial_number
 }
 
 fn manufacturer_matches(saved: &MonitorFingerprint, current: &MonitorFingerprint) -> bool {
