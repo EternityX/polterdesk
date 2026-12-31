@@ -147,13 +147,7 @@ fn main() {
                                         let listview =
                                             windows::Win32::Foundation::HWND(raw_hwnd as *mut _);
                                         desktop::toggle::show_icons(listview);
-                                        if let Some(ref snapshot) = guard.snapshot {
-                                            desktop::positions::restore_snapshot(
-                                                listview, snapshot,
-                                            );
-                                        }
                                         guard.toggle_state = app_state::ToggleState::Visible;
-                                        guard.snapshot = None;
                                     }
                                 }
                                 app_state::restore_taskbar_for_exit(&mut guard);
@@ -176,16 +170,14 @@ fn main() {
                                 });
                             }
                         }
-                        AppEvent::HotkeyConflict(_binding) => {
+                        AppEvent::HotkeyConflict | AppEvent::TaskbarHotkeyConflict => {
+                            let taskbar = matches!(event, AppEvent::TaskbarHotkeyConflict);
                             if let Some(settings_window) = settings_window.as_ref() {
+                                let view = settings_window.view.clone();
                                 let _ = cx.update(|cx| {
-                                    ui::show_window(settings_window.handle, cx);
-                                });
-                            }
-                        }
-                        AppEvent::TaskbarHotkeyConflict(_binding) => {
-                            if let Some(settings_window) = settings_window.as_ref() {
-                                let _ = cx.update(|cx| {
+                                    view.update(cx, |view, cx| {
+                                        view.show_hotkey_conflict(taskbar, cx);
+                                    });
                                     ui::show_window(settings_window.handle, cx);
                                 });
                             }

@@ -5,8 +5,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_SHIFT, MOD_WIN,
 };
 
-const HOTKEY_ID: i32 = 1;
-pub const TASKBAR_HOTKEY_ID: i32 = 2;
+const ICON_HOTKEY_IDS: [i32; 2] = [1, 3];
+const TASKBAR_HOTKEY_IDS: [i32; 2] = [2, 4];
+
+/// Whether a `WM_HOTKEY` identifier belongs to the taskbar hotkey.
+pub fn is_taskbar_hotkey(id: i32) -> bool {
+    TASKBAR_HOTKEY_IDS.contains(&id)
+}
 
 #[derive(Debug)]
 pub enum HotkeyError {
@@ -43,69 +48,88 @@ fn vk_code(key: &VirtualKey) -> u32 {
     }
 }
 
-/// Registers the global hotkey. Returns Err(Conflict) if already registered by another app.
-pub fn register(hwnd: HWND, binding: &HotkeyBinding) -> Result<(), HotkeyError> {
-    let mods = make_mods(binding);
-    let vk = vk_code(&binding.key);
+/// Registration of system-wide hotkeys, replaceable in tests.
+pub trait HotkeyRegistry {
+    fn register(&mut self, id: i32, binding: &HotkeyBinding) -> Result<(), HotkeyError>;
+    fn unregister(&mut self, id: i32);
+}
 
-    // SAFETY: hwnd is a valid window handle. RegisterHotKey associates the hotkey
-    // with this window's message queue. If the hotkey is already registered by
-    // another application, the call fails.
-    let result = unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, vk) };
+/// Hotkeys that are delivered to a window as `WM_HOTKEY`. Only usable on the window's own thread.
+pub struct WindowHotkeys(pub HWND);
 
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // ERROR_HOTKEY_ALREADY_REGISTERED = 1409
-            if e.code().0 as u32 == 0x80070581 {
-                Err(HotkeyError::Conflict)
-            } else {
-                Err(HotkeyError::Other(e))
-            }
-        }
+impl HotkeyRegistry for WindowHotkeys {
+    fn register(&mut self, id: i32, binding: &HotkeyBinding) -> Result<(), HotkeyError> {
+        // SAFETY: RegisterHotKey only associates the hotkey with this window. It fails if the
+        // hotkey is already registered, by this or by another application.
+        unsafe { RegisterHotKey(Some(self.0), id, make_mods(binding), vk_code(&binding.key)) }
+            .map_err(|error| {
+                // ERROR_HOTKEY_ALREADY_REGISTERED = 1409
+                if error.code().0 as u32 == 0x80070581 {
+                    HotkeyError::Conflict
+                } else {
+                    HotkeyError::Other(error)
+                }
+            })
+    }
+
+    fn unregister(&mut self, id: i32) {
+        // SAFETY: Unregistering a hotkey associated with this window.
+        let _ = unsafe { UnregisterHotKey(Some(self.0), id) };
     }
 }
 
-/// Unregisters the global hotkey.
-pub fn unregister(hwnd: HWND) {
-    // SAFETY: Unregistering the hotkey associated with this window.
-    let _ = unsafe { UnregisterHotKey(Some(hwnd), HOTKEY_ID) };
+/// One configurable hotkey. It alternates between two identifiers, so that a new binding is
+/// registered before the old one is given up.
+pub struct HotkeySlot {
+    ids: [i32; 2],
+    active: Option<(i32, HotkeyBinding)>,
 }
 
-/// Unregisters and re-registers with a new binding.
-pub fn reregister(hwnd: HWND, binding: &HotkeyBinding) -> Result<(), HotkeyError> {
-    unregister(hwnd);
-    register(hwnd, binding)
-}
-
-/// Registers the taskbar hotkey.
-pub fn register_taskbar(hwnd: HWND, binding: &HotkeyBinding) -> Result<(), HotkeyError> {
-    let mods = make_mods(binding);
-    let vk = vk_code(&binding.key);
-
-    // SAFETY: RegisterHotKey associates the taskbar hotkey with TASKBAR_HOTKEY_ID.
-    let result = unsafe { RegisterHotKey(Some(hwnd), TASKBAR_HOTKEY_ID, mods, vk) };
-
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if e.code().0 as u32 == 0x80070581 {
-                Err(HotkeyError::Conflict)
-            } else {
-                Err(HotkeyError::Other(e))
-            }
+impl HotkeySlot {
+    pub fn icons() -> Self {
+        Self {
+            ids: ICON_HOTKEY_IDS,
+            active: None,
         }
     }
-}
 
-/// Unregisters the taskbar hotkey.
-pub fn unregister_taskbar(hwnd: HWND) {
-    // SAFETY: Unregistering the taskbar hotkey associated with TASKBAR_HOTKEY_ID.
-    let _ = unsafe { UnregisterHotKey(Some(hwnd), TASKBAR_HOTKEY_ID) };
-}
+    pub fn taskbar() -> Self {
+        Self {
+            ids: TASKBAR_HOTKEY_IDS,
+            active: None,
+        }
+    }
 
-/// Unregisters and re-registers the taskbar hotkey with a new binding.
-pub fn reregister_taskbar(hwnd: HWND, binding: &HotkeyBinding) -> Result<(), HotkeyError> {
-    unregister_taskbar(hwnd);
-    register_taskbar(hwnd, binding)
+    /// The binding that currently works.
+    pub fn active(&self) -> Option<&HotkeyBinding> {
+        self.active.as_ref().map(|(_, binding)| binding)
+    }
+
+    /// Switches to `binding`, or to no hotkey. On failure the active binding keeps working.
+    pub fn set(
+        &mut self,
+        registry: &mut impl HotkeyRegistry,
+        binding: Option<&HotkeyBinding>,
+    ) -> Result<(), HotkeyError> {
+        if self.active() == binding {
+            return Ok(());
+        }
+        let replacement = match binding {
+            Some(binding) => {
+                let in_use = self.active.as_ref().map(|(id, _)| *id);
+                let id = if in_use == Some(self.ids[0]) {
+                    self.ids[1]
+                } else {
+                    self.ids[0]
+                };
+                registry.register(id, binding)?;
+                Some((id, binding.clone()))
+            }
+            None => None,
+        };
+        if let Some((id, _)) = std::mem::replace(&mut self.active, replacement) {
+            registry.unregister(id);
+        }
+        Ok(())
+    }
 }

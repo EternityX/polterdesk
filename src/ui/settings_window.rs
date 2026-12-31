@@ -174,6 +174,18 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Explains why a hotkey was not accepted, on the tab where it is set.
+    pub fn show_hotkey_conflict(&mut self, taskbar: bool, cx: &mut Context<Self>) {
+        if taskbar {
+            self.taskbar_hotkey_conflict = true;
+            self.active_tab = SettingsTab::Taskbar;
+        } else {
+            self.hotkey_conflict = true;
+            self.active_tab = SettingsTab::Icons;
+        }
+        self.reload_settings(cx);
+    }
+
     pub fn handle_layout_event(&mut self, event: LayoutEvent, cx: &mut Context<Self>) {
         if let Some(dismissal) = self.layouts.apply_event(event) {
             cx.spawn(async move |view, cx| {
@@ -261,7 +273,7 @@ impl SettingsView {
                 div()
                     .text_color(HideIconsTheme::primary())
                     .text_sm()
-                    .child("This hotkey is already in use by another application."),
+                    .child("That hotkey is already in use. Choose another one."),
             )
         } else {
             None
@@ -371,7 +383,7 @@ impl SettingsView {
                 div()
                     .text_color(HideIconsTheme::primary())
                     .text_sm()
-                    .child("This hotkey conflicts with another binding."),
+                    .child("That hotkey is already in use. Choose another one."),
             )
         } else {
             None

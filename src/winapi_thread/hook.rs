@@ -1,15 +1,25 @@
 use crate::app_state::SharedState;
+use crate::desktop::finder::window_pid;
 use std::cell::UnsafeCell;
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
+use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetAncestor, GetClassNameW, GetShellWindow, GetSystemMetrics,
-    GetWindowThreadProcessId, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT,
-    HHOOK, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK, WH_MOUSE_LL, WM_LBUTTONDOWN,
+    CallNextHookEx, GetAncestor, GetClassNameW, GetMessageW, GetShellWindow, GetSystemMetrics,
+    PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WindowFromPoint, GA_ROOT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_QUIT,
 };
 
-static HOOK_STATE: OnceLock<SharedState> = OnceLock::new();
+struct HookContext {
+    state: SharedState,
+    /// The notification window, which performs the toggle on its own thread.
+    target: isize,
+}
+
+static HOOK_CONTEXT: OnceLock<HookContext> = OnceLock::new();
 
 struct ClickTracker {
     last_point: POINT,
@@ -116,34 +126,80 @@ fn utf16_eq(wide: &[u16], s: &str) -> bool {
     wide.iter().copied().eq(s.encode_utf16())
 }
 
-/// Returns the id of the process that created `hwnd`; 0 on failure.
-fn window_pid(hwnd: HWND) -> u32 {
-    let mut pid = 0u32;
-    // SAFETY: pid is a valid out-pointer for the duration of the call.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    pid
+/// The low-level mouse hook on a thread of its own.
+///
+/// Every mouse event in the system waits for this thread, and Windows silently removes the hook if
+/// it is too slow. Nothing else may run here, least of all calls that wait for Explorer.
+pub struct MouseHook {
+    thread_id: u32,
+    join: JoinHandle<()>,
 }
 
-/// Installs the WH_MOUSE_LL hook. Must be called from the thread that pumps messages.
-pub fn install(state: SharedState) -> Option<HHOOK> {
-    let _ = HOOK_STATE.set(state);
+impl MouseHook {
+    /// Installs the hook. Double-clicks on the desktop post `WM_TOGGLE_DESKTOP` to `target`.
+    pub fn install(state: SharedState, target: HWND) -> Option<Self> {
+        let _ = HOOK_CONTEXT.set(HookContext {
+            state,
+            target: target.0 as isize,
+        });
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let join = thread::Builder::new()
+            .name("mouse-hook".into())
+            .spawn(move || run(ready_tx))
+            .ok()?;
+        match ready_rx.recv() {
+            Ok(thread_id) => Some(Self { thread_id, join }),
+            Err(_) => {
+                let _ = join.join();
+                None
+            }
+        }
+    }
 
-    // SAFETY: SetWindowsHookExW installs a low-level mouse hook. The callback
-    // runs on this thread's message pump. hmod=None and thread_id=0 means global.
-    let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) };
-    match hook {
-        Ok(h) => Some(h),
-        Err(e) => {
-            eprintln!("Failed to install mouse hook: {e}");
-            None
+    pub fn uninstall(self) {
+        // SAFETY: The thread reported readiness only after creating its message queue.
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if posted.is_ok() || self.join.is_finished() {
+            let _ = self.join.join();
         }
     }
 }
 
-/// Uninstalls the WH_MOUSE_LL hook.
-pub fn uninstall(hook: HHOOK) {
-    // SAFETY: UnhookWindowsHookEx removes a previously installed hook.
-    let _ = unsafe { UnhookWindowsHookEx(hook) };
+/// Runs the hook until `WM_QUIT`. Sends the thread id once ready, or drops the sender on failure.
+fn run(ready: mpsc::SyncSender<u32>) {
+    let mut msg = MSG::default();
+    // SAFETY: PeekMessageW creates this thread's message queue. The hook callback runs on this
+    // thread while GetMessageW waits. hmod=None and thread_id=0 makes the hook global.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) {
+            Ok(hook) => hook,
+            Err(error) => {
+                eprintln!("Failed to install mouse hook: {error}");
+                return;
+            }
+        };
+        let _ = ready.send(GetCurrentThreadId());
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+        let _ = UnhookWindowsHookEx(hook);
+    }
+}
+
+/// Whether the double-click is ours: on empty desktop space, or anywhere on it while the icons are
+/// hidden. On an icon the system has to handle it, for example to open the program.
+fn toggles_desktop(state: &SharedState, pt: POINT) -> bool {
+    // The state is locked for as long as a toggle takes, and this must not wait for Explorer.
+    let Ok(guard) = state.try_lock() else {
+        return false;
+    };
+    let listview = match guard.toggle_state {
+        crate::app_state::ToggleState::Visible => guard.listview_hwnd,
+        crate::app_state::ToggleState::Hidden => None,
+    };
+    drop(guard);
+    !listview.is_some_and(|raw| {
+        crate::desktop::positions::hit_test_icon(HWND(raw as *mut _), (pt.x, pt.y))
+    })
 }
 
 /// Low-level mouse hook callback.
@@ -153,7 +209,7 @@ unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LP
         return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     }
 
-    let Some(state) = HOOK_STATE.get() else {
+    let Some(context) = HOOK_CONTEXT.get() else {
         return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     };
 
@@ -163,33 +219,21 @@ unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LP
     let msg = wparam.0 as u32;
 
     // Only handle left button down on the desktop
-    if msg == WM_LBUTTONDOWN && is_click_on_desktop(pt) && is_double_click(pt) {
-        // Check if the click hit an actual icon - if so, let the system handle it
-        // (e.g. open the program). Only toggle when clicking empty desktop space.
-        let hit_icon = {
-            let guard = state.lock().unwrap();
-            if guard.toggle_state == crate::app_state::ToggleState::Visible {
-                if let Some(raw_hwnd) = guard.listview_hwnd {
-                    let listview = windows::Win32::Foundation::HWND(raw_hwnd as *mut _);
-                    crate::desktop::positions::hit_test_icon(listview, (pt.x, pt.y))
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+    if msg == WM_LBUTTONDOWN
+        && is_click_on_desktop(pt)
+        && is_double_click(pt)
+        && toggles_desktop(&context.state, pt)
+    {
+        // SAFETY: Posting a payload-free message; it fails harmlessly if the window is gone.
+        let posted = unsafe {
+            PostMessageW(
+                Some(HWND(context.target as *mut _)),
+                super::WM_TOGGLE_DESKTOP,
+                WPARAM(0),
+                LPARAM(0),
+            )
         };
-
-        if !hit_icon {
-            // perform_toggle handles taskbar too when hide_taskbar_with_icons is on
-            crate::app_state::perform_toggle(state);
-            // Refresh the tray tooltip so it reflects the new state. The double-click
-            // path mutates state exactly like the hotkey/menu handlers (which refresh);
-            // without this the tooltip goes stale, e.g. shows "Visible" after a hide.
-            let tray_hwnd = state.lock().unwrap().winapi_hwnd;
-            if let Some(raw) = tray_hwnd {
-                super::update_tray_tooltip(windows::Win32::Foundation::HWND(raw as *mut _), state);
-            }
+        if posted.is_ok() {
             return LRESULT(1); // Swallow the double-click
         }
     }

@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::desktop::taskbar::{Taskbar, WindowsTaskbar, ABS_ALWAYSONTOP, ABS_AUTOHIDE};
+use crate::desktop::{finder, toggle};
 use crate::layout::service::{LayoutCommandSender, LayoutEvent};
 use crate::settings::Settings;
+use windows::Win32::Foundation::HWND;
 
 /// Current visibility state of desktop icons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,9 +26,10 @@ pub enum AppEvent {
     /// Settings changed outside the settings window, which has to show the new values.
     SettingsChanged,
     ExitRequested,
-    HotkeyConflict(crate::settings::HotkeyBinding),
-    /// Taskbar hotkey registration failed - conflict detected.
-    TaskbarHotkeyConflict(crate::settings::HotkeyBinding),
+    /// The icon hotkey is unavailable; the settings hold the one that still works, if any.
+    HotkeyConflict,
+    /// The same for the taskbar hotkey.
+    TaskbarHotkeyConflict,
     NativeToggleDetected,
     Layout(LayoutEvent),
 }
@@ -35,24 +38,6 @@ impl From<LayoutEvent> for AppEvent {
     fn from(event: LayoutEvent) -> Self {
         Self::Layout(event)
     }
-}
-
-/// Per-icon data captured from the desktop listview.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct IconPosition {
-    pub index: usize,
-    pub point: (i32, i32),
-    pub bounds: (i32, i32, i32, i32),
-}
-
-/// Snapshot of all icon positions captured before hiding.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct DesktopSnapshot {
-    pub item_count: usize,
-    pub positions: Vec<IconPosition>,
-    pub captured_at: std::time::Instant,
 }
 
 /// Shared application state accessed by both threads.
@@ -66,7 +51,6 @@ pub struct AppState {
     pub settings: Settings,
     /// Where changes are saved, or None to keep them in memory only.
     pub settings_path: Option<PathBuf>,
-    pub snapshot: Option<DesktopSnapshot>,
     pub listview_hwnd: Option<isize>,
     pub gpui_tx: mpsc::Sender<AppEvent>,
     /// Command-only access to the dedicated layout worker.
@@ -86,7 +70,6 @@ impl AppState {
             taskbar_original_state: None,
             settings,
             settings_path: None,
-            snapshot: None,
             listview_hwnd: None,
             gpui_tx: tx,
             layout_tx: None,
@@ -168,7 +151,7 @@ pub fn resolve_initial_state(
 /// the resolved state and the desktop listview handle (raw isize) if found, so the
 /// caller can seed AppState without a second lookup.
 pub fn detect_initial_state(settings: &mut Settings) -> (InitialState, Option<isize>) {
-    use crate::desktop::{finder, taskbar, toggle};
+    use crate::desktop::taskbar;
 
     let listview = finder::find_desktop_listview();
     // If we can't locate the listview, assume Visible — the safest default, and the
@@ -244,57 +227,48 @@ pub fn restore_taskbar_for_exit(guard: &mut AppState) {
     }
 }
 
+/// Returns the desktop listview, looking it up again if it is unknown or gone. Explorer creates a
+/// new one, usually visible, when it restarts, so its visibility is adopted along with it.
+pub fn refresh_listview(guard: &mut AppState) -> Option<HWND> {
+    let known = guard.listview_hwnd.map(|raw| HWND(raw as *mut _));
+    if let Some(listview) = known.filter(|listview| finder::is_window(*listview)) {
+        return Some(listview);
+    }
+    let found = finder::find_desktop_listview();
+    adopt_listview(
+        guard,
+        found.map(|listview| (listview.0 as isize, toggle::is_visible(listview))),
+    );
+    found
+}
+
+/// Replaces the desktop listview with a new handle and its visibility. While there is none, the
+/// toggle state stays as it is.
+pub fn adopt_listview(guard: &mut AppState, listview: Option<(isize, bool)>) {
+    guard.listview_hwnd = listview.map(|(raw, _)| raw);
+    if let Some((_, visible)) = listview {
+        guard.toggle_state = if visible {
+            ToggleState::Visible
+        } else {
+            ToggleState::Hidden
+        };
+    }
+}
+
 /// Performs the toggle operation: hide if visible, show if hidden.
-/// Re-resolves the listview HWND if stale or not yet found.
+///
+/// Hiding only makes the listview invisible, exactly as Explorer's own "Show desktop icons" does.
+/// The icons keep their positions, so there is nothing to save or restore.
 pub fn perform_toggle(state: &SharedState) {
-    use crate::desktop::{finder, positions, toggle};
-    use windows::Win32::Foundation::HWND;
-
     let mut guard = state.lock().unwrap();
-
-    // Resolve or re-resolve the listview handle
-    let listview = match guard.listview_hwnd {
-        Some(raw) => {
-            let hwnd = HWND(raw as *mut _);
-            // Verify the window still exists
-            // SAFETY: IsWindow is a read-only query on a window handle.
-            let valid =
-                unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool();
-            if valid {
-                hwnd
-            } else {
-                match finder::find_desktop_listview() {
-                    Some(h) => {
-                        guard.listview_hwnd = Some(h.0 as isize);
-                        h
-                    }
-                    None => {
-                        eprintln!("Could not find desktop listview");
-                        return;
-                    }
-                }
-            }
-        }
-        None => match finder::find_desktop_listview() {
-            Some(h) => {
-                guard.listview_hwnd = Some(h.0 as isize);
-                h
-            }
-            None => {
-                eprintln!("Could not find desktop listview");
-                return;
-            }
-        },
+    let Some(listview) = refresh_listview(&mut guard) else {
+        eprintln!("Could not find desktop listview");
+        return;
     };
-
     let combined_mode = guard.settings.hide_taskbar_with_icons;
 
     match guard.toggle_state {
         ToggleState::Visible => {
-            // Save snapshot before hiding
-            if let Some(snapshot) = positions::save_snapshot(listview) {
-                guard.snapshot = Some(snapshot);
-            }
             toggle::hide_icons(listview);
             guard.toggle_state = ToggleState::Hidden;
 
@@ -305,10 +279,6 @@ pub fn perform_toggle(state: &SharedState) {
         }
         ToggleState::Hidden => {
             toggle::show_icons(listview);
-            if let Some(ref snapshot) = guard.snapshot {
-                positions::restore_snapshot(listview, snapshot);
-            }
-            guard.snapshot = None;
             guard.toggle_state = ToggleState::Visible;
 
             // In combined mode, restore taskbar

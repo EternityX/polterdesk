@@ -16,6 +16,13 @@ pub fn get_taskbar_state() -> u32 {
     result as u32
 }
 
+/// Whether there is a taskbar at all. While Explorer restarts there is not, and its state then
+/// reads as if auto-hide had been turned off.
+pub fn exists() -> bool {
+    // SAFETY: FindWindowW is a read-only query with a constant class name.
+    unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.is_ok()
+}
+
 /// Returns true if the taskbar is currently in auto-hide mode (ABS_AUTOHIDE set).
 /// This is an authoritative read of the live OS state, but note it cannot tell you
 /// *who* enabled auto-hide (us vs. the user's own preference).
