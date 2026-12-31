@@ -27,6 +27,8 @@ Notable changes to Polterdesk, newest first. Versions follow [Semantic Versionin
 - The tray icon comes back after Explorer restarts ([#14](https://github.com/EternityX/polterdesk/issues/14)).
 - Polterdesk no longer turns off taskbar auto-hide if you already had it on in Windows
   ([#12](https://github.com/EternityX/polterdesk/issues/12)).
+- Exiting no longer shows desktop icons that are turned off in Windows
+  ([#17](https://github.com/EternityX/polterdesk/issues/17)).
 
 **Settings**
 

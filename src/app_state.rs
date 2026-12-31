@@ -220,6 +220,22 @@ pub fn show_taskbar(guard: &mut AppState, taskbar: &mut impl Taskbar) -> bool {
     recorded.is_some()
 }
 
+/// Returns the listview whose icons have to be shown when the app exits, if any. Icons that the
+/// user has turned off in Windows stay hidden, like a taskbar that auto-hides on its own.
+pub fn icons_to_show_on_exit(guard: &AppState, hidden_in_windows: bool) -> Option<isize> {
+    guard
+        .listview_hwnd
+        .filter(|_| guard.toggle_state == ToggleState::Hidden && !hidden_in_windows)
+}
+
+/// Shows the icons on app exit, unless they are meant to be hidden without the app too.
+pub fn restore_icons_for_exit(guard: &mut AppState) {
+    if let Some(raw) = icons_to_show_on_exit(guard, toggle::hidden_in_windows()) {
+        toggle::show_icons(HWND(raw as *mut _));
+        guard.toggle_state = ToggleState::Visible;
+    }
+}
+
 /// Gives the taskbar back to the user on app exit.
 pub fn restore_taskbar_for_exit(guard: &mut AppState) {
     if show_taskbar(guard, &mut WindowsTaskbar) {

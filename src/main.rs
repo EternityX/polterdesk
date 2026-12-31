@@ -142,14 +142,7 @@ fn main() {
                             // Restore icons and taskbar before quitting
                             {
                                 let mut guard = state.lock().unwrap();
-                                if guard.toggle_state == app_state::ToggleState::Hidden {
-                                    if let Some(raw_hwnd) = guard.listview_hwnd {
-                                        let listview =
-                                            windows::Win32::Foundation::HWND(raw_hwnd as *mut _);
-                                        desktop::toggle::show_icons(listview);
-                                        guard.toggle_state = app_state::ToggleState::Visible;
-                                    }
-                                }
+                                app_state::restore_icons_for_exit(&mut guard);
                                 app_state::restore_taskbar_for_exit(&mut guard);
                             }
                             if let Some(service) = layout_service.take() {
