@@ -1,6 +1,8 @@
 use std::path::Path;
+use windows::core::HSTRING;
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
-    RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
+    RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -26,48 +28,52 @@ pub fn run_command(exe: &Path, debug_build: bool) -> Option<String> {
 ///
 /// Enabling is a no-op in debug builds, leaving any existing entry as it is.
 pub fn set_startup(enabled: bool) {
-    unsafe {
-        let subkey = windows::core::HSTRING::from(RUN_KEY);
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-
-        // SAFETY: Opening a well-known registry key path with write access.
-        let result = RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_SET_VALUE, &mut hkey);
-        if result.is_err() {
-            eprintln!("Failed to open registry key: {:?}", result);
-            return;
-        }
-
-        let value_name = windows::core::HSTRING::from(VALUE_NAME);
-
-        if enabled {
-            let exe_path = match std::env::current_exe() {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("Failed to get exe path: {e}");
-                    let _ = windows::Win32::Foundation::CloseHandle(
-                        windows::Win32::Foundation::HANDLE(hkey.0),
-                    );
-                    return;
-                }
-            };
-
-            let Some(command) = run_command(&exe_path, cfg!(debug_assertions)) else {
-                eprintln!("Debug build: not registering for Windows startup");
-                let _ = windows::Win32::Foundation::CloseHandle(
-                    windows::Win32::Foundation::HANDLE(hkey.0),
-                );
+    let result = if enabled {
+        let exe_path = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("Failed to get exe path: {error}");
                 return;
-            };
-            let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
-            let data = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            }
+        };
+        let Some(command) = run_command(&exe_path, cfg!(debug_assertions)) else {
+            eprintln!("Debug build: not registering for Windows startup");
+            return;
+        };
+        write_user_value(RUN_KEY, VALUE_NAME, &command)
+    } else {
+        delete_user_value(RUN_KEY, VALUE_NAME)
+    };
+    if let Err(error) = result {
+        eprintln!("Failed to change Windows startup: {error}");
+    }
+}
 
-            // SAFETY: Writing a REG_SZ value with valid data to an open registry key.
-            let _ = RegSetValueExW(hkey, &value_name, None, REG_SZ, Some(data));
-        } else {
-            // SAFETY: Deleting a registry value from an open key.
-            let _ = RegDeleteValueW(hkey, &value_name);
-        }
+/// Writes a string value below HKEY_CURRENT_USER.
+pub fn write_user_value(key: &str, name: &str, value: &str) -> windows::core::Result<()> {
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: The strings are null-terminated and `wide` holds exactly the given number of bytes.
+    // The function opens and closes the key itself.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key),
+            &HSTRING::from(name),
+            REG_SZ.0,
+            Some(wide.as_ptr().cast()),
+            std::mem::size_of_val(wide.as_slice()) as u32,
+        )
+    }
+    .ok()
+}
 
-        let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(hkey.0));
+/// Deletes a value below HKEY_CURRENT_USER. A value that does not exist is not an error.
+pub fn delete_user_value(key: &str, name: &str) -> windows::core::Result<()> {
+    // SAFETY: The strings are null-terminated. The function opens and closes the key itself.
+    match unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name))
+    } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        result => result.ok(),
     }
 }
