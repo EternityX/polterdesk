@@ -887,7 +887,7 @@ fn layout_service_auto_restore_uses_fake_clock_debounce_stability_and_self_suppr
         event,
         LayoutEvent::OperationFinished {
             operation: LayoutOperation::RestoreProfile { automatic: true, .. },
-            result: Ok(LayoutOperationSuccess::NoChange { reason }),
+            result: Ok(LayoutOperationSuccess::NotRepeated { reason }),
         } if reason.contains("self-generated")
     )));
 }
@@ -1560,7 +1560,7 @@ fn layout_service_newer_manual_restore_suppression_survives_stale_automatic_canc
         matches!(
             &self_event_result,
             LayoutEvent::OperationFinished {
-                result: Ok(LayoutOperationSuccess::NoChange { reason }),
+                result: Ok(LayoutOperationSuccess::NotRepeated { reason }),
                 ..
             } if reason.contains("suppressed self-generated")
         ),
@@ -2099,7 +2099,7 @@ fn layout_service_partial_automatic_restore_preserves_newer_manual_suppression()
         matches!(
             &self_event_result,
             LayoutEvent::OperationFinished {
-                result: Ok(LayoutOperationSuccess::NoChange { reason }),
+                result: Ok(LayoutOperationSuccess::NotRepeated { reason }),
                 ..
             } if reason.contains("suppressed self-generated")
         ),

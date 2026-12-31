@@ -152,6 +152,10 @@ pub enum LayoutOperationSuccess {
     NoChange {
         reason: String,
     },
+    /// An automatic restore had nothing new to do, so what the previous one reported still stands.
+    NotRepeated {
+        reason: String,
+    },
     Shutdown,
 }
 
@@ -745,13 +749,13 @@ where
                             })
                         }
                         AutoRestoreDecision::AlreadyAttempted => {
-                            Ok(LayoutOperationSuccess::NoChange {
+                            Ok(LayoutOperationSuccess::NotRepeated {
                                 reason: "automatic restore was already attempted for this topology"
                                     .into(),
                             })
                         }
                         AutoRestoreDecision::SuppressedSelfEvent => {
-                            Ok(LayoutOperationSuccess::NoChange {
+                            Ok(LayoutOperationSuccess::NotRepeated {
                                 reason: "suppressed self-generated topology event".into(),
                             })
                         }
