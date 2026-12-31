@@ -653,7 +653,7 @@ impl SettingsView {
                     div()
                         .text_color(HideIconsTheme::text_secondary())
                         .text_xs()
-                        .child("\u{00a9} 2026 EternityX \u{2014} MIT License"),
+                        .child("\u{00a9} 2027 Jeramie (EternityX) \u{2014} MIT License"),
                 ),
         );
 
