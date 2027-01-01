@@ -4,6 +4,9 @@ Notable changes to Polterdesk, newest first. Versions follow [Semantic Versionin
 
 ## [1.3.1] - 2027-01-01
 
+Thanks to [@Jl3v](https://github.com/Jl3v) for the
+[code audit](https://github.com/EternityX/polterdesk/issues/7) that led to this release.
+
 ### Fixed
 
 **Layouts**
