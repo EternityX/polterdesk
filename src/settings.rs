@@ -1,5 +1,8 @@
+use crate::files;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// Keyboard modifier keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,44 +80,30 @@ pub enum ThemeMode {
 }
 
 /// User settings persisted to %APPDATA%\Polterdesk\settings.json.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Fields missing from the file take their value from `Settings::default`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
-    #[serde(default = "default_hotkey")]
     pub hotkey: Option<HotkeyBinding>,
     pub start_with_windows: bool,
     pub theme_mode: ThemeMode,
     /// When true, all toggle actions (hotkey + double-click) also toggle taskbar auto-hide.
-    #[serde(default = "default_true")]
     pub hide_taskbar_with_icons: bool,
     /// Separate hotkey for taskbar toggle; active only when hide_taskbar_with_icons is false.
-    #[serde(default)]
     pub taskbar_hotkey: Option<HotkeyBinding>,
     /// When true, the app starts hidden in the system tray (no settings window shown).
-    #[serde(default)]
     pub start_minimized: bool,
     /// What happens when the minimize button is clicked.
-    #[serde(default)]
     pub minimize_behavior: MinimizeBehavior,
     /// What happens when the close button is clicked.
-    #[serde(default)]
     pub close_behavior: CloseBehavior,
     /// Persisted original taskbar state for crash recovery; cleared after restore.
-    #[serde(default)]
     pub taskbar_original_state: Option<u32>,
     /// Enables the opt-in, unsupported DPI restoration backend for layout profiles.
-    #[serde(default)]
     pub experimental_dpi_restore: bool,
     /// Allows documented maximized-state restoration even though it may activate or reorder windows.
-    #[serde(default)]
     pub restore_maximized_windows: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_hotkey() -> Option<HotkeyBinding> {
-    Some(HotkeyBinding::default())
 }
 
 impl Default for Settings {
@@ -137,61 +126,82 @@ impl Default for Settings {
 
 impl Settings {
     /// Returns the path to the settings file.
-    fn settings_path() -> Option<PathBuf> {
-        std::env::var("APPDATA").ok().map(|appdata| {
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|appdata| {
             PathBuf::from(appdata)
                 .join("Polterdesk")
                 .join("settings.json")
         })
     }
 
-    /// Loads settings from disk, falling back to defaults on any error.
-    pub fn load() -> Self {
-        let Some(path) = Self::settings_path() else {
-            return Self::default();
-        };
-
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            let settings = Self::default();
-            let _ = settings.save();
-            return settings;
-        };
-
-        match serde_json::from_str::<Settings>(&contents) {
-            Ok(mut settings) => {
-                // Validate hotkey - revert to default if invalid
-                if let Some(ref hk) = settings.hotkey {
-                    if !hk.is_valid() {
-                        eprintln!("Invalid hotkey in settings, reverting to default");
-                        settings.hotkey = Some(HotkeyBinding::default());
-                        let _ = settings.save();
-                    }
+    /// Loads settings, creating the file if there is none yet.
+    ///
+    /// A damaged file is kept under another name, and every setting that can still be read from it
+    /// is used. Any other read error is returned without touching the file, which is probably fine
+    /// and must not be replaced with defaults.
+    pub fn load_from(path: &Path) -> io::Result<Self> {
+        let (mut settings, mut changed) = match fs::read(path) {
+            Ok(contents) => match serde_json::from_slice(&contents) {
+                Ok(settings) => (settings, false),
+                Err(error) => {
+                    eprintln!("Failed to parse settings: {error}");
+                    files::set_aside_corrupt(path)?;
+                    (Self::salvage(&contents), true)
                 }
-                settings
-            }
-            Err(e) => {
-                eprintln!("Failed to parse settings: {e}, using defaults");
-                let settings = Self::default();
-                let _ = settings.save();
-                settings
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), true),
+            Err(error) => return Err(error),
+        };
+        changed |= settings.replace_invalid_hotkeys();
+        if changed {
+            if let Err(error) = settings.save_to(path) {
+                eprintln!("Failed to save settings: {error}");
             }
         }
+        Ok(settings)
     }
 
-    /// Saves settings to disk.
-    pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = Self::settings_path() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "APPDATA not set",
-            ));
-        };
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// Reads whichever fields are valid and uses the defaults for the rest.
+    fn salvage(contents: &[u8]) -> Self {
+        let mut settings = Self::default();
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(contents) {
+            let Ok(serde_json::Value::Object(mut accepted)) = serde_json::to_value(&settings)
+            else {
+                return settings;
+            };
+            for (name, value) in fields {
+                let mut candidate = accepted.clone();
+                candidate.insert(name, value);
+                if let Ok(valid) = serde_json::from_value(candidate.clone().into()) {
+                    settings = valid;
+                    accepted = candidate;
+                }
+            }
         }
+        settings
+    }
 
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&path, json)
+    /// Returns whether anything had to be replaced.
+    fn replace_invalid_hotkeys(&mut self) -> bool {
+        let invalid = |hotkey: &Option<HotkeyBinding>| {
+            hotkey.as_ref().is_some_and(|binding| !binding.is_valid())
+        };
+        let mut replaced = false;
+        if invalid(&self.hotkey) {
+            eprintln!("Invalid hotkey in settings, reverting to default");
+            self.hotkey = Some(HotkeyBinding::default());
+            replaced = true;
+        }
+        if invalid(&self.taskbar_hotkey) {
+            eprintln!("Invalid taskbar hotkey in settings, clearing it");
+            self.taskbar_hotkey = None;
+            replaced = true;
+        }
+        replaced
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        files::write_atomically(path, &json)
     }
 }

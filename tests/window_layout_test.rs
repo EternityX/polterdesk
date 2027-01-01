@@ -1168,8 +1168,9 @@ fn saved_pixels_are_only_reused_on_a_monitor_with_the_same_size_and_scale() {
 
     restore_window_snapshots(&mut io, &saved, WindowRestorePolicy::default());
 
+    // Twice the scale doubles the size, except that the height no longer fits on the monitor.
     let (_, rect, _) = io.placements[0];
-    assert_eq!((rect.width, rect.height), (2593, 2895));
+    assert_eq!((rect.width, rect.height), (2593, 1480));
 }
 
 #[test]
@@ -1409,4 +1410,111 @@ fn live_windows_window_capture_returns_well_formed_geometry() {
         && window.geometry.height > 0
         && window.geometry.dpi > 0
         && !window.monitor.edid_hash.is_empty()));
+}
+
+/// Restores a window saved on a 3840x2160 monitor after that monitor changed to `size`, next to a
+/// second monitor on its right. Returns the placement.
+fn placement_after_resolution_change(saved_rect: Rect, size: (i32, i32)) -> Rect {
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let before = monitor("A", rect(0, 0, 3840, 2160), rect(0, 0, 3840, 2120), 96);
+    let after = monitor(
+        "A",
+        rect(0, 0, size.0, size.1),
+        rect(0, 0, size.0, size.1 - 40),
+        96,
+    );
+    let neighbor = monitor(
+        "B",
+        rect(size.0, 0, 1920, 1080),
+        rect(size.0, 0, 1920, 1040),
+        96,
+    );
+    let window = |bounds, normal_position| LiveWindow {
+        normal_position,
+        owning_monitor_bounds: bounds,
+        dpi: 96,
+        ..live_window(identity(1, 1, 1, "doc"), 1)
+    };
+    let saved = capture_window_snapshots(
+        &[window(before.bounds, saved_rect)],
+        std::slice::from_ref(&before),
+    )
+    .unwrap();
+    let mut io = FakeRestoreIo {
+        windows: vec![window(after.bounds, rect(5, 5, 300, 200))],
+        monitors: vec![after, neighbor],
+        ..Default::default()
+    };
+    restore_window_snapshots(&mut io, &saved, WindowRestorePolicy::default());
+    io.placements[0].1
+}
+
+#[test]
+fn window_stays_on_its_monitor_when_the_resolution_shrank() {
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    for (saved, expected) in [
+        // Would have landed on the monitor to the right, or below every monitor.
+        (rect(3000, 100, 800, 600), rect(1128, 100, 800, 600)),
+        (rect(100, 1500, 800, 600), rect(100, 448, 800, 600)),
+        // Larger than the monitor: shrunk to fit, keeping the usual invisible borders.
+        (rect(0, 0, 3000, 2000), rect(-8, -8, 1936, 1056)),
+        // Already fits, including the invisible border of a window at the left edge.
+        (rect(200, 100, 800, 600), rect(200, 100, 800, 600)),
+        (rect(-7, 0, 800, 600), rect(-7, 0, 800, 600)),
+    ] {
+        assert_eq!(
+            placement_after_resolution_change(saved, (1920, 1080)),
+            expected
+        );
+    }
+}
+
+#[test]
+fn window_that_hung_over_the_edge_returns_exactly_when_the_resolution_is_unchanged() {
+    let overhanging = Rect {
+        x: 3500,
+        y: 100,
+        width: 800,
+        height: 600,
+    };
+    assert_eq!(
+        placement_after_resolution_change(overhanging, (3840, 2160)),
+        overhanging
+    );
+}
+
+#[test]
+fn window_restore_does_not_use_another_unit_of_the_same_monitor_model() {
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut saved_monitor = monitor("AAA", bounds, bounds, 96);
+    let mut current_monitor = monitor("BBB", bounds, bounds, 96);
+    saved_monitor.fingerprint.friendly_name = "DELL U2720Q".into();
+    current_monitor.fingerprint.friendly_name = "DELL U2720Q".into();
+    let current = live_window(identity(1, 1, 1, "doc"), 1);
+    let saved = snapshot(current.identity.clone(), &saved_monitor, 1);
+    let mut io = FakeRestoreIo {
+        windows: vec![current],
+        monitors: vec![current_monitor],
+        ..Default::default()
+    };
+
+    let report = restore_window_snapshots(&mut io, &[saved], WindowRestorePolicy::default());
+
+    assert!(report.skipped_windows[0].reason.contains("missing"));
+    assert!(io.placements.is_empty());
 }

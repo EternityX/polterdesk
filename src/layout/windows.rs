@@ -1,6 +1,7 @@
 //! DPI-aware capture and fail-closed restoration of already-open desktop windows.
 
 use super::display::{DisplayBackend, WindowsDisplayBackend};
+use super::matching::serials_conflict;
 use super::{
     ExactPlacement, MonitorFingerprint, Rect, RestoreReport, SkippedWindow, WindowGeometry,
     WindowIdentity, WindowSnapshot,
@@ -45,6 +46,8 @@ const MINIMIZED_SHOW_STATE: u32 = 2;
 const MAXIMIZED_SHOW_STATE: u32 = 3;
 const SHOW_NO_ACTIVATE: u32 = 4;
 const SHOW_MINIMIZED_NO_ACTIVATE: u32 = 7;
+/// Width of the transparent resize border around most windows, in 96-DPI units.
+const INVISIBLE_BORDER: i64 = 8;
 const PLACEMENT_ATTEMPTS: u32 = 3;
 const PLACEMENT_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -482,7 +485,7 @@ fn geometry_to_screen_rect(
             i64::from(monitor.bounds.y),
         );
     }
-    Ok(Rect {
+    let rect = Rect {
         x: checked_i32(
             i64::from(monitor.bounds.x) + i64::from(scale(i64::from(geometry.x), monitor.dpi, 96)?),
         )?,
@@ -491,6 +494,32 @@ fn geometry_to_screen_rect(
         )?,
         width: scale(i64::from(geometry.width), monitor.dpi, 96)?,
         height: scale(i64::from(geometry.height), monitor.dpi, 96)?,
+    };
+    fit_to_monitor(rect, monitor)
+}
+
+/// Moves, and if necessary shrinks, a rectangle saved on a monitor of a different size or scale so
+/// that it does not end up on another monitor. The invisible resize borders may still hang over.
+fn fit_to_monitor(rect: Rect, monitor: &LiveMonitor) -> Result<Rect, WindowError> {
+    let border = i64::from(scale(INVISIBLE_BORDER, monitor.dpi, 96)?);
+    let fit = |start: i32, length: i32, area_start: i32, area_length: i32| {
+        let first = i64::from(area_start) - border;
+        let available = i64::from(area_length) + 2 * border;
+        let length = i64::from(length).min(available);
+        let last = first + available - length;
+        Ok::<_, WindowError>((
+            checked_i32(i64::from(start).clamp(first, last))?,
+            checked_i32(length)?,
+        ))
+    };
+    let area = monitor.work_area;
+    let (x, width) = fit(rect.x, rect.width, area.x, area.width)?;
+    let (y, height) = fit(rect.y, rect.height, area.y, area.height)?;
+    Ok(Rect {
+        x,
+        y,
+        width,
+        height,
     })
 }
 
@@ -884,6 +913,7 @@ fn monitor_candidates(saved: &MonitorFingerprint, current: &[LiveMonitor]) -> Ve
         }),
         monitor_indices_at_tier(current, |candidate| {
             saved.edid_serial_number != 0
+                && !serials_conflict(saved, candidate)
                 && candidate
                     .edid_manufacturer
                     .eq_ignore_ascii_case(&saved.edid_manufacturer)
@@ -900,6 +930,7 @@ fn monitor_candidates(saved: &MonitorFingerprint, current: &[LiveMonitor]) -> Ve
     }
     monitor_indices_at_tier(current, |candidate| {
         !saved.edid_manufacturer.is_empty()
+            && !serials_conflict(saved, candidate)
             && saved.edid_product != 0
             && !saved.friendly_name.trim().is_empty()
             && candidate

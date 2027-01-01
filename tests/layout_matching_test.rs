@@ -62,3 +62,40 @@ fn layout_monitor_matching_rejects_missing_extra_and_ambiguous_sets() {
         Err(MonitorMatchError::Ambiguous { .. })
     ));
 }
+
+#[test]
+fn layout_monitor_matching_never_overrules_conflicting_serial_numbers() {
+    let saved_text = monitor("DEL", 1, "AAA", 0, "hash-a", "DELL U2720Q");
+    let saved_number = monitor("DEL", 1, "", 7, "hash-a", "DELL U2720Q");
+    for (saved, current) in [
+        // Another unit of the same model.
+        (
+            &saved_text,
+            monitor("DEL", 1, "BBB", 0, "hash-b", "DELL U2720Q"),
+        ),
+        (
+            &saved_number,
+            monitor("DEL", 1, "", 8, "hash-b", "DELL U2720Q"),
+        ),
+        // Many vendors put the same placeholder in the numeric serial of every unit.
+        (
+            &monitor("DEL", 1, "AAA", 0x0101_0101, "hash-a", "DELL U2720Q"),
+            monitor("DEL", 1, "BBB", 0x0101_0101, "hash-b", "DELL U2720Q"),
+        ),
+    ] {
+        assert!(
+            matches!(
+                match_monitors(std::slice::from_ref(saved), std::slice::from_ref(&current)),
+                Err(MonitorMatchError::Missing { .. })
+            ),
+            "{saved:?} matched {current:?}"
+        );
+    }
+}
+
+#[test]
+fn layout_monitor_matching_still_uses_the_name_when_a_serial_is_not_reported() {
+    let saved = monitor("DEL", 1, "AAA", 7, "hash-a", "DELL U2720Q");
+    let current = monitor("DEL", 1, "", 0, "hash-b", "DELL U2720Q");
+    assert!(match_monitors(&[saved], &[current]).is_ok());
+}

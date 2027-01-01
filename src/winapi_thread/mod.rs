@@ -2,23 +2,26 @@ pub mod hook;
 pub mod hotkey;
 pub mod tray;
 
-use crate::app_state::{AppEvent, SharedState, ToggleState};
+use crate::app_state::{refresh_listview, AppEvent, SharedState, ToggleState};
+use crate::desktop::toggle;
 use crate::layout::service::{LayoutCommand, LayoutCommandSender};
+use hotkey::{HotkeySlot, WindowHotkeys};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Devices::Display::GUID_DEVINTERFACE_MONITOR;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterDeviceNotificationW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, GWLP_USERDATA, HDEVNOTIFY, MSG,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DEVICECHANGE, WM_HOTKEY, WM_QUIT, WM_TIMER,
-    WNDCLASSW,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterDeviceNotificationW,
+    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    UnregisterDeviceNotification, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
+    DEV_BROADCAST_HDR, GWLP_USERDATA, HDEVNOTIFY, HICON, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_DEVICECHANGE, WM_HOTKEY, WM_QUIT, WM_TIMER, WNDCLASSW,
 };
 
 /// Pure policy for deciding which broadcast notifications represent monitor topology changes.
@@ -59,10 +62,23 @@ const NATIVE_CHECK_INTERVAL_MS: u32 = 250;
 pub const WM_REREGISTER_HOTKEY: u32 = 0x0402; // WM_APP + 2
 /// Custom message posted by the GPUI thread to stop the background message loop.
 pub const WM_SHUTDOWN: u32 = 0x0403; // WM_APP + 3
+/// Posted by the mouse hook after a double-click on empty desktop space.
+pub const WM_TOGGLE_DESKTOP: u32 = 0x0404;
+/// Posted to ourselves when Explorer has created a new taskbar.
+const WM_RESTORE_TRAY_ICON: u32 = 0x0405;
 
 struct WindowContext {
     state: SharedState,
     layout_tx: Option<LayoutCommandSender>,
+    tray_icon: HICON,
+    /// Identifier of the broadcast that Explorer sends for every new taskbar.
+    taskbar_created: u32,
+    hotkeys: RefCell<Hotkeys>,
+}
+
+struct Hotkeys {
+    icons: HotkeySlot,
+    taskbar: HotkeySlot,
 }
 
 enum WinapiReady {
@@ -82,7 +98,7 @@ impl WinapiThreadHandle {
                 // SAFETY: Readiness is sent only after the owning thread creates its window and
                 // message queue. The thread-message fallback cannot be lost before that point.
                 let window_posted = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    PostMessageW(
                         Some(HWND(hwnd as *mut _)),
                         WM_SHUTDOWN,
                         WPARAM(0),
@@ -158,53 +174,6 @@ fn run_message_loop(state: SharedState, ready_tx: SyncSender<WinapiReady>) {
         }
         let hwnd = hwnd.unwrap();
 
-        // Store the shared app state and a dedicated layout sender in window user data.
-        // The topology-notification path uses only the sender and never locks AppState.
-        let layout_tx = state.lock().unwrap().layout_tx.clone();
-        let context_ptr = Box::into_raw(Box::new(WindowContext {
-            state: state.clone(),
-            layout_tx,
-        }));
-        // SAFETY: Setting user data on our own valid window.
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, context_ptr as isize);
-
-        // Store the notification window HWND so the GPUI thread can post messages.
-        {
-            let mut guard = state.lock().unwrap();
-            guard.winapi_hwnd = Some(hwnd.0 as isize);
-        }
-
-        let monitor_notification = register_monitor_notifications(hwnd);
-        let _ = ready_tx.send(WinapiReady::Window {
-            hwnd: hwnd.0 as isize,
-            thread_id: windows::Win32::System::Threading::GetCurrentThreadId(),
-        });
-
-        // Register hotkeys
-        {
-            let guard = state.lock().unwrap();
-            if let Some(ref binding) = guard.settings.hotkey {
-                if let Err(e) = hotkey::register(hwnd, binding) {
-                    eprintln!("Failed to register hotkey: {:?}", e);
-                    let _ = guard
-                        .gpui_tx
-                        .send(AppEvent::HotkeyConflict(binding.clone()));
-                }
-            }
-
-            // Register taskbar hotkey only in separate mode
-            if !guard.settings.hide_taskbar_with_icons {
-                if let Some(ref tb_binding) = guard.settings.taskbar_hotkey {
-                    if let Err(e) = hotkey::register_taskbar(hwnd, tb_binding) {
-                        eprintln!("Failed to register taskbar hotkey: {:?}", e);
-                        let _ = guard
-                            .gpui_tx
-                            .send(AppEvent::TaskbarHotkeyConflict(tb_binding.clone()));
-                    }
-                }
-            }
-        }
-
         // Load the application icon from the embedded resource for the tray
         let hicon = {
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -230,7 +199,7 @@ fn run_message_loop(state: SharedState, ready_tx: SyncSender<WinapiReady>) {
                 .ok()
             });
             match icon {
-                Some(h) => windows::Win32::UI::WindowsAndMessaging::HICON(h.0),
+                Some(h) => HICON(h.0),
                 None => {
                     // Fallback to system application icon
                     windows::Win32::UI::WindowsAndMessaging::LoadIconW(
@@ -241,13 +210,46 @@ fn run_message_loop(state: SharedState, ready_tx: SyncSender<WinapiReady>) {
                 }
             }
         };
+
+        // Store the shared app state and a dedicated layout sender in window user data.
+        // The topology-notification path uses only the sender and never locks AppState.
+        let layout_tx = state.lock().unwrap().layout_tx.clone();
+        let context_ptr = Box::into_raw(Box::new(WindowContext {
+            state: state.clone(),
+            layout_tx,
+            tray_icon: hicon,
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            hotkeys: RefCell::new(Hotkeys {
+                icons: HotkeySlot::icons(),
+                taskbar: HotkeySlot::taskbar(),
+            }),
+        }));
+        // SAFETY: The context is freed only at the end of this function.
+        let context = &*context_ptr;
+        // SAFETY: Setting user data on our own valid window.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, context_ptr as isize);
+
+        // Store the notification window HWND so the GPUI thread can post messages.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.winapi_hwnd = Some(hwnd.0 as isize);
+        }
+
+        let monitor_notification = register_monitor_notifications(hwnd);
+        let _ = ready_tx.send(WinapiReady::Window {
+            hwnd: hwnd.0 as isize,
+            thread_id: windows::Win32::System::Threading::GetCurrentThreadId(),
+        });
+
+        apply_hotkeys(hwnd, context);
+
         tray::add(hwnd, hicon);
         // Reflect the startup-detected state (icons/taskbar) in the tooltip immediately,
         // rather than leaving the default "Icons visible" until the first toggle.
         update_tray_tooltip(hwnd, &state);
 
         // Install the low-level mouse hook for desktop double-click detection
-        let mouse_hook = hook::install(state.clone());
+        let mouse_hook = hook::MouseHook::install(state.clone(), hwnd);
 
         // Start a 250ms timer to detect native "Show Desktop Icons" toggle
         // SAFETY: SetTimer with a message-only window; WM_TIMER fires in the message loop.
@@ -258,14 +260,13 @@ fn run_message_loop(state: SharedState, ready_tx: SyncSender<WinapiReady>) {
             None,
         );
 
-        // Message pump - must run continuously to keep WH_MOUSE_LL hook alive
         let mut msg = MSG::default();
         // SAFETY: Standard Win32 message loop. GetMessageW blocks until a message arrives.
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
                 WM_HOTKEY => {
                     let hotkey_id = msg.wParam.0 as i32;
-                    if hotkey_id == hotkey::TASKBAR_HOTKEY_ID {
+                    if hotkey::is_taskbar_hotkey(hotkey_id) {
                         crate::app_state::perform_taskbar_toggle(&state);
                     } else {
                         crate::app_state::perform_toggle(&state);
@@ -290,10 +291,13 @@ fn run_message_loop(state: SharedState, ready_tx: SyncSender<WinapiReady>) {
 
         // Cleanup
         if let Some(h) = mouse_hook {
-            hook::uninstall(h);
+            h.uninstall();
         }
-        hotkey::unregister(hwnd);
-        hotkey::unregister_taskbar(hwnd);
+        {
+            let mut hotkeys = context.hotkeys.borrow_mut();
+            let _ = hotkeys.icons.set(&mut WindowHotkeys(hwnd), None);
+            let _ = hotkeys.taskbar.set(&mut WindowHotkeys(hwnd), None);
+        }
         tray::remove(hwnd);
         if let Some(notification) = monitor_notification {
             if let Err(error) = UnregisterDeviceNotification(notification) {
@@ -355,34 +359,65 @@ pub fn enqueue_topology_changed(sender: Option<&LayoutCommandSender>) {
     }
 }
 
-/// Checks if the desktop listview became visible externally while we think it's hidden.
-/// Also checks if the taskbar auto-hide state was changed externally.
+/// Registers the hotkeys from the settings. One that is unavailable is reported, and the setting
+/// goes back to the hotkey that still works, if there is one.
+fn apply_hotkeys(hwnd: HWND, context: &WindowContext) {
+    let (icons, taskbar) = {
+        let guard = context.state.lock().unwrap();
+        let settings = &guard.settings;
+        // The taskbar has its own hotkey only when it is not toggled along with the icons.
+        let taskbar = settings
+            .taskbar_hotkey
+            .clone()
+            .filter(|_| !settings.hide_taskbar_with_icons);
+        (settings.hotkey.clone(), taskbar)
+    };
+    let mut registry = WindowHotkeys(hwnd);
+    let mut hotkeys = context.hotkeys.borrow_mut();
+
+    if taskbar.is_none() {
+        let _ = hotkeys.taskbar.set(&mut registry, None);
+    }
+    if let Err(error) = hotkeys.icons.set(&mut registry, icons.as_ref()) {
+        eprintln!("Failed to register hotkey: {error:?}");
+        let mut guard = context.state.lock().unwrap();
+        if let Some(active) = hotkeys.icons.active() {
+            guard.settings.hotkey = Some(active.clone());
+            guard.save_settings();
+        }
+        let _ = guard.gpui_tx.send(AppEvent::HotkeyConflict);
+    }
+    if let Err(error) = hotkeys.taskbar.set(&mut registry, taskbar.as_ref()) {
+        eprintln!("Failed to register taskbar hotkey: {error:?}");
+        let mut guard = context.state.lock().unwrap();
+        if let Some(active) = hotkeys.taskbar.active() {
+            guard.settings.taskbar_hotkey = Some(active.clone());
+            guard.save_settings();
+        }
+        let _ = guard.gpui_tx.send(AppEvent::TaskbarHotkeyConflict);
+    }
+}
+
+/// Checks if the desktop icons were shown externally while we think they are hidden, or if Explorer
+/// restarted and replaced them. Also checks if the taskbar auto-hide state was changed externally.
 ///
 /// Returns true if the internal state was changed as a result, so the caller can
 /// refresh anything derived from it (e.g. the tray tooltip).
 fn check_native_toggle(state: &SharedState) -> bool {
     let mut guard = state.lock().unwrap();
-    let mut changed = false;
+    let previous = guard.toggle_state;
 
-    // Check desktop icon native toggle
-    if guard.toggle_state == ToggleState::Hidden {
-        if let Some(raw_hwnd) = guard.listview_hwnd {
-            let hwnd = HWND(raw_hwnd as *mut _);
-            // SAFETY: IsWindowVisible is a read-only query.
-            let visible =
-                unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool();
-            if visible {
-                // Native toggle detected - update state
-                guard.toggle_state = ToggleState::Visible;
-                guard.snapshot = None;
-                let _ = guard.gpui_tx.send(AppEvent::NativeToggleDetected);
-                changed = true;
-            }
-        }
+    let listview = refresh_listview(&mut guard);
+    if guard.toggle_state == ToggleState::Hidden && listview.is_some_and(toggle::is_visible) {
+        guard.toggle_state = ToggleState::Visible;
+    }
+    let mut changed = guard.toggle_state != previous;
+    if changed {
+        let _ = guard.gpui_tx.send(AppEvent::NativeToggleDetected);
     }
 
     // Check taskbar external state change
-    if guard.taskbar_hidden {
+    if guard.taskbar_hidden && crate::desktop::taskbar::exists() {
         let current_state = crate::desktop::taskbar::get_taskbar_state();
         // We expect ABS_AUTOHIDE to be set (bit 0). If it's gone, user changed it externally.
         let autohide_active = (current_state & 0x01) != 0;
@@ -391,7 +426,7 @@ fn check_native_toggle(state: &SharedState) -> bool {
             guard.taskbar_hidden = false;
             guard.taskbar_original_state = None;
             guard.settings.taskbar_original_state = None;
-            let _ = guard.settings.save();
+            guard.save_settings();
             changed = true;
         }
     }
@@ -456,12 +491,15 @@ fn handle_command(wparam: WPARAM, state: &SharedState, hwnd: HWND) {
             update_tray_tooltip(hwnd, state);
         }
         tray::IDM_STARTUP => {
-            let mut guard = state.lock().unwrap();
-            let new_val = !guard.settings.start_with_windows;
-            guard.settings.start_with_windows = new_val;
-            let _ = guard.settings.save();
-            drop(guard);
-            crate::startup::set_startup(new_val);
+            let settings = crate::app_state::change_settings(state, |settings| {
+                settings.start_with_windows = !settings.start_with_windows;
+            });
+            crate::startup::set_startup(settings.start_with_windows);
+            let _ = state
+                .lock()
+                .unwrap()
+                .gpui_tx
+                .send(AppEvent::SettingsChanged);
         }
         tray::IDM_CLOSE => {
             perform_exit(state, hwnd);
@@ -523,41 +561,27 @@ unsafe extern "system" fn wnd_proc(
                 handle_tray_message(lparam, hwnd, state);
                 return LRESULT(0);
             }
-            m if m == WM_REREGISTER_HOTKEY => {
-                let guard = state.lock().unwrap();
-                let binding = guard.settings.hotkey.clone();
-                let hide_taskbar_with_icons = guard.settings.hide_taskbar_with_icons;
-                let taskbar_hotkey = guard.settings.taskbar_hotkey.clone();
-                drop(guard);
-
-                // Re-register icon hotkey (or unregister if cleared)
-                if let Some(ref b) = binding {
-                    if let Err(e) = hotkey::reregister(hwnd, b) {
-                        eprintln!("Failed to re-register hotkey: {:?}", e);
-                        let guard = state.lock().unwrap();
-                        let _ = guard.gpui_tx.send(AppEvent::HotkeyConflict(b.clone()));
-                    }
-                } else {
-                    hotkey::unregister(hwnd);
-                }
-
-                // Re-register taskbar hotkey (or unregister if in combined mode)
-                if !hide_taskbar_with_icons {
-                    if let Some(ref tb_binding) = taskbar_hotkey {
-                        if let Err(e) = hotkey::reregister_taskbar(hwnd, tb_binding) {
-                            eprintln!("Failed to re-register taskbar hotkey: {:?}", e);
-                            let guard = state.lock().unwrap();
-                            let _ = guard
-                                .gpui_tx
-                                .send(AppEvent::TaskbarHotkeyConflict(tb_binding.clone()));
-                        }
-                    } else {
-                        hotkey::unregister_taskbar(hwnd);
-                    }
-                } else {
-                    hotkey::unregister_taskbar(hwnd);
-                }
-
+            WM_REREGISTER_HOTKEY => {
+                apply_hotkeys(hwnd, context);
+                return LRESULT(0);
+            }
+            WM_TOGGLE_DESKTOP => {
+                // Handles the taskbar too when hide_taskbar_with_icons is on
+                crate::app_state::perform_toggle(state);
+                update_tray_tooltip(hwnd, state);
+                return LRESULT(0);
+            }
+            WM_RESTORE_TRAY_ICON => {
+                tray::add(hwnd, context.tray_icon);
+                update_tray_tooltip(hwnd, state);
+                return LRESULT(0);
+            }
+            m if m == context.taskbar_created && m != 0 => {
+                // A broadcast can arrive while this thread waits for Explorer with the state
+                // locked, so the work is left to the message loop.
+                // SAFETY: Posting a payload-free message to our own window.
+                let _ =
+                    unsafe { PostMessageW(Some(hwnd), WM_RESTORE_TRAY_ICON, WPARAM(0), LPARAM(0)) };
                 return LRESULT(0);
             }
             _ => {}

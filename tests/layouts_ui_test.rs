@@ -674,3 +674,66 @@ fn winapi_shutdown_never_joins_a_live_unsignaled_thread() {
     assert!(shutdown_allows_join(true, false, false, false));
     assert!(!shutdown_allows_join(false, false, false, false));
 }
+
+#[test]
+fn layouts_skipped_repeat_keeps_the_previous_restore_result() {
+    let restore = || LayoutOperation::RestoreProfile {
+        profile_id: "desk".into(),
+        automatic: true,
+    };
+    let repeat = |model: &mut LayoutsViewModel| {
+        model.apply_event(LayoutEvent::OperationStarted {
+            operation: restore(),
+        });
+        model.apply_event(LayoutEvent::OperationFinished {
+            operation: restore(),
+            result: Ok(LayoutOperationSuccess::NotRepeated {
+                reason: "automatic restore was already attempted for this topology".into(),
+            }),
+        })
+    };
+
+    let mut model = LayoutsViewModel::default();
+    assert!(repeat(&mut model).is_none());
+    assert_eq!(model.status_message(), None);
+    assert!(!model.is_busy());
+
+    model.apply_event(LayoutEvent::OperationStarted {
+        operation: restore(),
+    });
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation: restore(),
+        result: Err(LayoutOperationFailure {
+            message: "driver refused the mode".into(),
+        }),
+    });
+    assert!(repeat(&mut model).is_none());
+    assert_eq!(model.status_tone(), StatusTone::Error);
+    assert_eq!(model.status_details(), ["driver refused the mode"]);
+}
+
+#[test]
+fn layouts_routine_notice_still_expires_after_a_skipped_repeat() {
+    let restore = || LayoutOperation::RestoreProfile {
+        profile_id: "desk".into(),
+        automatic: true,
+    };
+    let mut model = LayoutsViewModel::default();
+    model.apply_event(LayoutEvent::OperationFinished {
+        operation: restore(),
+        result: Ok(LayoutOperationSuccess::WaitingForMonitors { missing: 1 }),
+    });
+    model.apply_event(LayoutEvent::OperationStarted {
+        operation: restore(),
+    });
+    let dismissal = model
+        .apply_event(LayoutEvent::OperationFinished {
+            operation: restore(),
+            result: Ok(LayoutOperationSuccess::NotRepeated {
+                reason: "suppressed self-generated topology event".into(),
+            }),
+        })
+        .expect("the notice that came back must expire again");
+    assert!(model.status_message().is_some());
+    assert!(model.dismiss_status(dismissal.revision()));
+}

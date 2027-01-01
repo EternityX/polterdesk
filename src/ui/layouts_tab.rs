@@ -109,6 +109,8 @@ pub struct LayoutsViewModel {
     confirming: Option<(String, LayoutAction)>,
     renaming: Option<String>,
     status: Option<OperationStatus>,
+    /// What the progress message of the running operation replaced.
+    replaced_status: Option<OperationStatus>,
     status_revision: u64,
 }
 
@@ -124,6 +126,7 @@ impl Default for LayoutsViewModel {
             confirming: None,
             renaming: None,
             status: None,
+            replaced_status: None,
             status_revision: 0,
         }
     }
@@ -320,6 +323,7 @@ impl LayoutsViewModel {
 
     fn start_operation(&mut self, operation: LayoutOperation) {
         if let Some(message) = progress_message(&operation) {
+            self.replaced_status = self.status.take();
             self.set_status(Some(OperationStatus::new(StatusTone::Neutral, message)));
         }
         self.busy_operation = Some(operation);
@@ -428,7 +432,16 @@ impl LayoutsViewModel {
                 if matches!(&result, Ok(LayoutOperationSuccess::ProfileRenamed { .. })) {
                     self.cancel_rename();
                 }
-                let status = format_operation_result(&operation, &result)?;
+                let replaced = self.replaced_status.take();
+                let status = if matches!(&result, Ok(LayoutOperationSuccess::NotRepeated { .. })) {
+                    let Some(replaced) = replaced else {
+                        self.set_status(None);
+                        return None;
+                    };
+                    replaced
+                } else {
+                    format_operation_result(&operation, &result)?
+                };
                 let routine = status.tone == StatusTone::Neutral && status.details.is_empty();
                 self.set_status(Some(status));
                 routine.then_some(StatusDismissal {
@@ -577,7 +590,8 @@ fn format_operation_result(
         LayoutOperationSuccess::NoChange { .. } => {
             OperationStatus::new(StatusTone::Neutral, "Everything is already in place.")
         }
-        LayoutOperationSuccess::ProfileRenamed { .. }
+        LayoutOperationSuccess::NotRepeated { .. }
+        | LayoutOperationSuccess::ProfileRenamed { .. }
         | LayoutOperationSuccess::ArmChanged { .. }
         | LayoutOperationSuccess::ProfilesRefreshed
         | LayoutOperationSuccess::TopologyChangeQueued
@@ -1401,8 +1415,7 @@ fn render_options(
                     "Restore maximized windows",
                     |this, _, _, cx| {
                         let enabled = !this.settings.restore_maximized_windows;
-                        this.settings.restore_maximized_windows = enabled;
-                        this.apply_settings();
+                        this.change_settings(|settings| settings.restore_maximized_windows = enabled);
                         this.send_layout_command(LayoutCommand::SetRestoreMaximizedWindows {
                             enabled,
                         });
@@ -1423,8 +1436,7 @@ fn render_options(
                     "Restore display scaling (experimental)",
                     |this, _, _, cx| {
                         let enabled = !this.settings.experimental_dpi_restore;
-                        this.settings.experimental_dpi_restore = enabled;
-                        this.apply_settings();
+                        this.change_settings(|settings| settings.experimental_dpi_restore = enabled);
                         this.send_layout_command(LayoutCommand::SetExperimentalDpi { enabled });
                         cx.notify();
                     },

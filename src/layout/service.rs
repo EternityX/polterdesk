@@ -152,6 +152,10 @@ pub enum LayoutOperationSuccess {
     NoChange {
         reason: String,
     },
+    /// An automatic restore had nothing new to do, so what the previous one reported still stands.
+    NotRepeated {
+        reason: String,
+    },
     Shutdown,
 }
 
@@ -745,13 +749,13 @@ where
                             })
                         }
                         AutoRestoreDecision::AlreadyAttempted => {
-                            Ok(LayoutOperationSuccess::NoChange {
+                            Ok(LayoutOperationSuccess::NotRepeated {
                                 reason: "automatic restore was already attempted for this topology"
                                     .into(),
                             })
                         }
                         AutoRestoreDecision::SuppressedSelfEvent => {
-                            Ok(LayoutOperationSuccess::NoChange {
+                            Ok(LayoutOperationSuccess::NotRepeated {
                                 reason: "suppressed self-generated topology event".into(),
                             })
                         }
@@ -1106,10 +1110,12 @@ where
             AutomaticCheckpoint::Cancel(cancellation) => {
                 // evaluate() marks the observation attempted before backend mutation. Reset only
                 // that latch, preserving coordinator state installed by commands just drained.
-                self.coordinator.automatic_attempt_cancelled();
-                if !cancellation.block_stale_suppression
-                    && matches!(report.topology, TopologyOutcome::Applied)
-                {
+                let displays_applied = matches!(report.topology, TopologyOutcome::Applied);
+                let windows_displaced = self
+                    .coordinator
+                    .automatic_attempt_cancelled(displays_applied);
+                // The event caused by our own apply is what brings the displaced windows back.
+                if !cancellation.block_stale_suppression && displays_applied && !windows_displaced {
                     self.coordinator
                         .suppress_next(saved.clone(), self.clock.monotonic());
                 }

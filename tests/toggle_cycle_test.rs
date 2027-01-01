@@ -1,64 +1,65 @@
-#[cfg(target_os = "windows")]
-mod windows_tests {
-    use polterdesk::desktop::{finder, positions, toggle};
+use polterdesk::desktop::{finder, toggle};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Memory::{
+    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE,
+};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ};
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
-    #[test]
-    fn toggle_cycle_preserves_positions() {
-        // Step 1: Find the desktop listview
-        let listview = finder::find_desktop_listview();
-        assert!(
-            listview.is_some(),
-            "Desktop listview not found - is explorer.exe running?"
-        );
-        let listview = listview.unwrap();
+const LVM_GETITEMCOUNT: u32 = 0x1004;
+const LVM_GETITEMPOSITION: u32 = 0x1010;
 
-        // Step 2: Save a snapshot - should have at least one icon
-        let snapshot = positions::save_snapshot(listview);
-        assert!(snapshot.is_some(), "Failed to save desktop snapshot");
-        let snapshot = snapshot.unwrap();
-        assert!(
-            snapshot.item_count > 0,
-            "Desktop has no icons - test requires at least one icon"
-        );
-
-        // Step 3: Hide icons
-        toggle::hide_icons(listview);
-        assert!(
-            !toggle::is_visible(listview),
-            "Listview should be hidden after hide_icons"
-        );
-
-        // Step 4: Show icons and restore positions
-        toggle::show_icons(listview);
-        positions::restore_snapshot(listview, &snapshot);
-        assert!(
-            toggle::is_visible(listview),
-            "Listview should be visible after show_icons"
-        );
-
-        // Step 5: Verify positions are restored (within 2px tolerance)
-        let restored_snapshot = positions::save_snapshot(listview);
-        assert!(
-            restored_snapshot.is_some(),
-            "Failed to save restored snapshot"
-        );
-        let restored = restored_snapshot.unwrap();
-
-        let check_count = snapshot.item_count.min(restored.item_count);
-        for i in 0..check_count {
-            let original = &snapshot.positions[i];
-            let restored_pos = &restored.positions[i];
-            let dx = (original.point.0 - restored_pos.point.0).abs();
-            let dy = (original.point.1 - restored_pos.point.1).abs();
-            assert!(
-                dx <= 2 && dy <= 2,
-                "Position mismatch for icon {}: original ({}, {}), restored ({}, {})",
-                i,
-                original.point.0,
-                original.point.1,
-                restored_pos.point.0,
-                restored_pos.point.1,
-            );
-        }
+fn icon_positions(listview: HWND) -> Vec<[i32; 2]> {
+    // SAFETY: Read-only messages. The listview writes each position to memory that is allocated
+    // in its own process and freed after the last message was answered.
+    unsafe {
+        let process = OpenProcess(
+            PROCESS_VM_OPERATION | PROCESS_VM_READ,
+            false,
+            finder::window_pid(listview),
+        )
+        .expect("open explorer");
+        let remote = VirtualAllocEx(process, None, 8, MEM_COMMIT, PAGE_READWRITE);
+        assert!(!remote.is_null());
+        let count = SendMessageW(listview, LVM_GETITEMCOUNT, None, None).0 as usize;
+        let positions = (0..count)
+            .map(|index| {
+                SendMessageW(
+                    listview,
+                    LVM_GETITEMPOSITION,
+                    Some(WPARAM(index)),
+                    Some(LPARAM(remote as isize)),
+                );
+                let mut point = [0i32; 2];
+                ReadProcessMemory(process, remote, point.as_mut_ptr().cast(), 8, None)
+                    .expect("read icon position");
+                point
+            })
+            .collect();
+        let _ = VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        let _ = CloseHandle(process);
+        positions
     }
+}
+
+#[test]
+#[ignore = "briefly hides and shows the icons on the real desktop"]
+fn toggle_cycle_preserves_positions() {
+    let listview =
+        finder::find_desktop_listview().expect("desktop listview not found - is Explorer running?");
+    assert!(
+        toggle::is_visible(listview),
+        "show the desktop icons before running this test"
+    );
+    let before = icon_positions(listview);
+
+    toggle::hide_icons(listview);
+    let hidden = !toggle::is_visible(listview);
+    toggle::show_icons(listview);
+
+    assert!(hidden, "hide_icons must hide the listview");
+    assert!(toggle::is_visible(listview));
+    assert!(!before.is_empty(), "the desktop needs at least one icon");
+    assert_eq!(icon_positions(listview), before);
 }

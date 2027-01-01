@@ -887,7 +887,7 @@ fn layout_service_auto_restore_uses_fake_clock_debounce_stability_and_self_suppr
         event,
         LayoutEvent::OperationFinished {
             operation: LayoutOperation::RestoreProfile { automatic: true, .. },
-            result: Ok(LayoutOperationSuccess::NoChange { reason }),
+            result: Ok(LayoutOperationSuccess::NotRepeated { reason }),
         } if reason.contains("self-generated")
     )));
 }
@@ -1560,7 +1560,7 @@ fn layout_service_newer_manual_restore_suppression_survives_stale_automatic_canc
         matches!(
             &self_event_result,
             LayoutEvent::OperationFinished {
-                result: Ok(LayoutOperationSuccess::NoChange { reason }),
+                result: Ok(LayoutOperationSuccess::NotRepeated { reason }),
                 ..
             } if reason.contains("suppressed self-generated")
         ),
@@ -2099,7 +2099,7 @@ fn layout_service_partial_automatic_restore_preserves_newer_manual_suppression()
         matches!(
             &self_event_result,
             LayoutEvent::OperationFinished {
-                result: Ok(LayoutOperationSuccess::NoChange { reason }),
+                result: Ok(LayoutOperationSuccess::NotRepeated { reason }),
                 ..
             } if reason.contains("suppressed self-generated")
         ),
@@ -3011,4 +3011,134 @@ fn layout_service_dpi_setting_command_updates_automatic_restore_immediately() {
         .unwrap()
         .calls
         .contains(&"display.restore:true".into()));
+}
+
+/// Interrupts an automatic restore right after it changed the displays, then lets the resulting
+/// display event settle. Returns the window backend calls.
+fn window_calls_after_interrupted_display_restore(interruption: LayoutCommand) -> Vec<String> {
+    let temp = TempStore::new();
+    let display = FakeDisplay::default();
+    let windows = FakeWindow::default();
+    let clock = AdvancingClock::default();
+    let saved = topology(vec![entry("A", 0, true)]);
+    let displaced = topology(vec![entry("A", 100, true)]);
+    let (settling_tx, settling_rx) = mpsc::sync_channel(1);
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    {
+        let mut state = display.0.lock().unwrap();
+        let captures = [
+            &displaced, &displaced, &saved, &saved, &saved, &saved, &saved,
+        ];
+        state.captures.extend(captures.map(|snapshot| {
+            Ok(DisplayCapture {
+                snapshot: snapshot.clone(),
+                warnings: Vec::new(),
+            })
+        }));
+        state
+            .current_monitors
+            .extend((0..12).map(|_| Ok(vec![monitor("A")])));
+        state.restores.extend([
+            successful_display_restore(),
+            RestoreReport {
+                topology: TopologyOutcome::AlreadyMatching,
+                ..RestoreReport::default()
+            },
+        ]);
+        state.capture_block = Some(CaptureBlock {
+            call_number: 3,
+            started: settling_tx,
+            released: released.clone(),
+        });
+    }
+    let mut store = LayoutProfileStore {
+        armed_profile_id: Some("a".into()),
+        ..LayoutProfileStore::default()
+    };
+    store
+        .profiles
+        .push(profile("a", ProfileScope::DisplaysAndWindows, saved));
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut worker = LayoutWorker::new(
+        store,
+        temp.path.clone(),
+        display,
+        windows.clone(),
+        clock.clone(),
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+    );
+    worker.handle_command(LayoutCommand::TopologyChanged);
+    clock.advance(Duration::from_millis(1500));
+    worker.poll_automatic();
+    clock.advance(Duration::from_millis(500));
+
+    let automatic_restore_finished = |event: &LayoutEvent| {
+        matches!(
+            event,
+            LayoutEvent::OperationFinished {
+                operation: LayoutOperation::RestoreProfile {
+                    automatic: true,
+                    ..
+                },
+                ..
+            }
+        )
+    };
+    let service = spawn_layout_worker(worker).expect("spawn layout worker");
+    settling_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the first settle read should block after the display apply");
+    let already_notified = interruption == LayoutCommand::TopologyChanged;
+    service.send(interruption).unwrap();
+    {
+        let (released, wake) = &*released;
+        *released.lock().expect("capture release state") = true;
+        wake.notify_all();
+    }
+    recv_layout_event(&event_rx, automatic_restore_finished);
+    assert!(
+        windows.0.lock().unwrap().calls.is_empty(),
+        "the interrupted attempt must stop before moving windows"
+    );
+
+    if !already_notified {
+        service.send(LayoutCommand::TopologyChanged).unwrap();
+        recv_layout_event(&event_rx, |event| {
+            matches!(
+                event,
+                LayoutEvent::OperationFinished {
+                    operation: LayoutOperation::TopologyChanged,
+                    ..
+                }
+            )
+        });
+    }
+    clock.advance(Duration::from_millis(1500));
+    // Wakes the worker, whose receive timeout runs on real time.
+    service.send(LayoutCommand::RefreshProfiles).unwrap();
+    recv_layout_event(&event_rx, automatic_restore_finished);
+    service.shutdown_and_join().expect("shutdown layout worker");
+
+    let calls = windows.0.lock().unwrap().calls.clone();
+    calls
+}
+
+#[test]
+fn layout_service_restores_windows_after_its_own_display_event_interrupts_the_restore() {
+    assert_eq!(
+        window_calls_after_interrupted_display_restore(LayoutCommand::TopologyChanged),
+        vec!["window.restore:false"]
+    );
+}
+
+#[test]
+fn layout_service_restores_windows_after_a_setting_change_interrupts_the_restore() {
+    assert_eq!(
+        window_calls_after_interrupted_display_restore(LayoutCommand::SetExperimentalDpi {
+            enabled: false
+        }),
+        vec!["window.restore:false"]
+    );
 }

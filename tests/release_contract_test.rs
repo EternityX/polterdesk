@@ -60,7 +60,7 @@ fn build_resources_are_generated_outside_tracked_assets() {
 }
 
 #[test]
-fn ci_runs_the_pure_unit_test_aggregator() {
+fn ci_runs_the_pure_unit_test_aggregator_and_the_library_tests() {
     let workflow = include_str!("../.github/workflows/ci.yml");
 
     assert!(
@@ -68,8 +68,8 @@ fn ci_runs_the_pure_unit_test_aggregator() {
         "CI must run the integration-test target that aggregates the pure unit suite"
     );
     assert!(
-        !workflow.contains("run: cargo test --lib"),
-        "cargo test --lib does not execute the project's tests/unit.rs aggregator"
+        workflow.contains("run: cargo test --lib"),
+        "tests/unit.rs does not include the tests inside the library, such as the mouse hook's"
     );
 }
 
@@ -132,7 +132,7 @@ fn ignored_tests_cannot_reach_live_restore_entry_points() {
     }
 
     assert_eq!(
-        ignored_count, 11,
+        ignored_count, 12,
         "the complete ignored-test set was audited"
     );
 }

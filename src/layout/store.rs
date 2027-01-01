@@ -1,9 +1,9 @@
 use super::model::LayoutProfile;
+use crate::files;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 const STORE_FILE_NAME: &str = "display-layouts.json";
@@ -43,7 +43,7 @@ impl LayoutProfileStore {
             Ok(store) if store.schema_version == STORE_SCHEMA_VERSION => Ok(store),
             Ok(store) => Err(unsupported_schema_error(store.schema_version)),
             Err(_) => {
-                preserve_corrupt_store(path)?;
+                files::set_aside_corrupt(path)?;
                 Ok(Self::default())
             }
         }
@@ -55,26 +55,8 @@ impl LayoutProfileStore {
             return Err(unsupported_schema_error(self.schema_version));
         }
 
-        let path = path.as_ref();
-        let parent = path.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "layout store path has no parent",
-            )
-        })?;
-        fs::create_dir_all(parent)?;
-
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let temporary_path = sibling_temporary_path(path);
-        fs::write(&temporary_path, json)?;
-
-        match fs::rename(&temporary_path, path) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(&temporary_path);
-                Err(error)
-            }
-        }
+        files::write_atomically(path.as_ref(), &json)
     }
 
     pub fn default_user_path() -> Option<PathBuf> {
@@ -106,32 +88,4 @@ fn unsupported_schema_error(schema_version: u32) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("unsupported layout store schema version {schema_version}"),
     )
-}
-
-fn preserve_corrupt_store(path: &Path) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "layout store path has no parent",
-        )
-    })?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_millis();
-    let corrupt_path = parent.join(format!("display-layouts.corrupt-{timestamp}.json"));
-    fs::rename(path, corrupt_path)
-}
-
-fn sibling_temporary_path(path: &Path) -> PathBuf {
-    let parent = path.parent().expect("checked by save_to");
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("display-layouts.json");
-    parent.join(format!(".{file_name}.{timestamp}.tmp"))
 }

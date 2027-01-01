@@ -1,8 +1,10 @@
-use polterdesk::app_state::{AppState, DesktopSnapshot, IconPosition, ToggleState};
+use polterdesk::app_state::{
+    adopt_listview, icons_to_show_on_exit, AppState, SharedState, ToggleState,
+};
 use polterdesk::settings::Settings;
 use std::sync::mpsc;
 
-fn make_test_state() -> polterdesk::app_state::SharedState {
+fn make_test_state() -> SharedState {
     let (tx, _rx) = mpsc::channel();
     AppState::new(Settings::default(), tx)
 }
@@ -12,103 +14,59 @@ fn initial_state_is_visible() {
     let state = make_test_state();
     let guard = state.lock().unwrap();
     assert_eq!(guard.toggle_state, ToggleState::Visible);
-    assert!(guard.snapshot.is_none());
+    assert_eq!(guard.listview_hwnd, None);
 }
 
 #[test]
-fn transition_visible_to_hidden_sets_snapshot() {
+fn icons_shown_by_a_restarted_explorer_are_no_longer_considered_hidden() {
+    let state = make_test_state();
+    let mut guard = state.lock().unwrap();
+    guard.toggle_state = ToggleState::Hidden;
+    guard.listview_hwnd = Some(1);
+
+    // The old desktop is gone and the new one does not exist yet.
+    adopt_listview(&mut guard, None);
+    assert_eq!(guard.listview_hwnd, None);
+    assert_eq!(guard.toggle_state, ToggleState::Hidden);
+
+    adopt_listview(&mut guard, Some((2, true)));
+    assert_eq!(guard.listview_hwnd, Some(2));
+    assert_eq!(guard.toggle_state, ToggleState::Visible);
+}
+
+#[test]
+fn icons_that_a_new_desktop_keeps_hidden_are_adopted_as_hidden() {
     let state = make_test_state();
     let mut guard = state.lock().unwrap();
 
-    // Simulate toggle: Visible -> Hidden
-    guard.toggle_state = ToggleState::Hidden;
-    guard.snapshot = Some(DesktopSnapshot {
-        item_count: 1,
-        positions: vec![IconPosition {
-            index: 0,
-            point: (10, 20),
-            bounds: (0, 10, 80, 90),
-        }],
-        captured_at: std::time::Instant::now(),
-    });
+    adopt_listview(&mut guard, Some((2, false)));
 
     assert_eq!(guard.toggle_state, ToggleState::Hidden);
-    assert!(guard.snapshot.is_some());
+}
+
+/// What exiting shows, for icons in the given state while Windows' own "Show desktop icons" is
+/// turned off or on.
+fn shown_on_exit(toggle_state: ToggleState, hidden_in_windows: bool) -> Option<isize> {
+    let state = make_test_state();
+    let mut guard = state.lock().unwrap();
+    guard.listview_hwnd = Some(1);
+    guard.toggle_state = toggle_state;
+    icons_to_show_on_exit(&guard, hidden_in_windows)
 }
 
 #[test]
-fn transition_hidden_to_visible_clears_snapshot() {
-    let state = make_test_state();
-    let mut guard = state.lock().unwrap();
-
-    // Set up Hidden state
-    guard.toggle_state = ToggleState::Hidden;
-    guard.snapshot = Some(DesktopSnapshot {
-        item_count: 0,
-        positions: vec![],
-        captured_at: std::time::Instant::now(),
-    });
-
-    // Transition back to Visible
-    guard.toggle_state = ToggleState::Visible;
-    guard.snapshot = None;
-
-    assert_eq!(guard.toggle_state, ToggleState::Visible);
-    assert!(guard.snapshot.is_none());
+fn icons_hidden_through_windows_stay_hidden_on_exit() {
+    assert_eq!(shown_on_exit(ToggleState::Hidden, true), None);
 }
 
 #[test]
-fn cannot_transition_hidden_to_hidden() {
-    // Hidden -> Hidden should be a no-op: snapshot remains unchanged
-    let state = make_test_state();
-    let mut guard = state.lock().unwrap();
-
-    guard.toggle_state = ToggleState::Hidden;
-    let snapshot = DesktopSnapshot {
-        item_count: 2,
-        positions: vec![
-            IconPosition {
-                index: 0,
-                point: (10, 20),
-                bounds: (0, 10, 80, 90),
-            },
-            IconPosition {
-                index: 1,
-                point: (100, 20),
-                bounds: (90, 10, 170, 90),
-            },
-        ],
-        captured_at: std::time::Instant::now(),
-    };
-    guard.snapshot = Some(snapshot);
-
-    // Attempting Hidden -> Hidden: state shouldn't change
-    assert_eq!(guard.toggle_state, ToggleState::Hidden);
-    assert!(guard.snapshot.is_some());
-    assert_eq!(guard.snapshot.as_ref().unwrap().item_count, 2);
+fn icons_only_the_app_has_hidden_are_shown_on_exit() {
+    // Also covers icons that a crash left hidden: they are adopted as hidden at the next start.
+    assert_eq!(shown_on_exit(ToggleState::Hidden, false), Some(1));
 }
 
 #[test]
-fn native_toggle_detected_from_hidden_sets_visible() {
-    let state = make_test_state();
-    let mut guard = state.lock().unwrap();
-
-    // Set up Hidden state
-    guard.toggle_state = ToggleState::Hidden;
-    guard.snapshot = Some(DesktopSnapshot {
-        item_count: 1,
-        positions: vec![IconPosition {
-            index: 0,
-            point: (10, 20),
-            bounds: (0, 10, 80, 90),
-        }],
-        captured_at: std::time::Instant::now(),
-    });
-
-    // Simulate NativeToggleDetected
-    guard.toggle_state = ToggleState::Visible;
-    guard.snapshot = None;
-
-    assert_eq!(guard.toggle_state, ToggleState::Visible);
-    assert!(guard.snapshot.is_none());
+fn visible_icons_are_left_alone_on_exit() {
+    assert_eq!(shown_on_exit(ToggleState::Visible, false), None);
+    assert_eq!(shown_on_exit(ToggleState::Visible, true), None);
 }
